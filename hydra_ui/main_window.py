@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import time
 
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QThread, QTimer, Signal
@@ -121,6 +123,11 @@ class MainWindow(QMainWindow):
         self._timer.setInterval(500)
         self._timer.timeout.connect(self._update_stats)
         self._timer.start()
+
+        self._hotplug_timer = QTimer(self)
+        self._hotplug_timer.setInterval(2000)
+        self._hotplug_timer.timeout.connect(self._check_hotplug)
+        self._hotplug_timer.start()
 
         QTimer.singleShot(150, self.discover)
 
@@ -341,6 +348,25 @@ class MainWindow(QMainWindow):
             )
             self.settings_page.set_device(None, False, err)
 
+    def _check_hotplug(self):
+        if self._quitting or (self._thread is not None and self._thread.isRunning()):
+            return
+        present = core.has_receiver_present()
+        if not self.device_ok and present:
+            self.discover()
+        elif self.device_ok and self.controller is None and not present:
+            self.receiver_info = None
+            self.device_ok = False
+            self.device_status.setText("Receiver not found")
+            self._paint_status_dot()
+            self.lighting_page.start_btn.setEnabled(False)
+            self.settings_page.start_btn.setEnabled(False)
+            self.show_banner(
+                "Hydra 10 receiver unplugged. Replug the 2.4 GHz dongle and switch "
+                "the keyboard to 2.4 GHz mode to auto-reconnect."
+            )
+            self.settings_page.set_device(None, False, "Receiver unplugged")
+
     def _paint_status_dot(self):
         if not hasattr(self, "_tokens"):
             return
@@ -498,9 +524,20 @@ class MainWindow(QMainWindow):
                 self.restore_from_tray()
 
     def restore_from_tray(self):
+        if self.isMinimized():
+            self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+        self.show()
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        if sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                user32 = ctypes.windll.user32
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
 
     def exit_application(self):
         self._quitting = True

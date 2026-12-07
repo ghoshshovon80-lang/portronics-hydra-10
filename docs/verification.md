@@ -317,5 +317,24 @@ Environment: Windows 11, Python 3.15.2, `hid` (`1.0.9`) + 64-bit `hidapi.dll`
 - User-verified live hardware control and PySide6 GUI operation in **2.4 GHz
   receiver mode (`VID:PID 3554:FA09`)**.
 
+---
+
+## Single-instance lock, hot-plug & latency optimizations — 2026-12-07
+
+- **Single-instance IPC (`QLocalServer` / `QLocalSocket`):** Verified in offscreen
+  Qt testing that a second launch signals the running server and restores/focuses
+  the existing `MainWindow` instead of opening a duplicate window.
+- **Hot-plug auto-reconnect:** Added `has_receiver_present()` (`hid.enumerate`)
+  polling every 2 s in `MainWindow` to detect `3554:FA09` unplug/replug cleanly.
+- **Timing & Sync optimizations:**
+  - Enabled 1 ms Windows multimedia timer resolution (`winmm.timeBeginPeriod(1)`)
+    during active streaming and tightened idle static poll to 15 ms.
+  - Optimized `ScreenSampler` (resize to `36×10` before RGB conversion, 60 ms TTL,
+    precomputed key sample coordinates).
+  - Optimized `AudioReactive` (1024-frame Hanning-windowed FFT, precomputed band
+    masks, RMS band energy with asymmetric attack/decay smoothing, 30 Hz UI meters).
+- **Wired mode (`258A:010C`):** Intentionally excluded because its `0xFF00` 520-byte
+  Feature descriptor does not expose `0xFF02` / `0x13` (`0x88`).
+
 
 

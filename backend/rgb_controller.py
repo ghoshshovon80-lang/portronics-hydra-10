@@ -20,6 +20,8 @@ firmware effect resumes. See rollback.md.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import ctypes
 import math
 import os
 import sys
@@ -452,6 +454,38 @@ def require_hid():
         raise RuntimeError("hidapi is not installed. Run: pip install hidapi")
 
 
+def has_receiver_present() -> bool:
+    """Fast read-only presence check for the 3554:FA09 2.4 GHz receiver."""
+    if hid is None:
+        return False
+    try:
+        return any(
+            d.get("usage_page", 0) >= 0xFF00 for d in hid.enumerate(VID, PID)
+        )
+    except Exception:
+        return False
+
+
+@contextmanager
+def _high_res_timer():
+    """Request 1 ms Windows multimedia timer resolution during active streaming."""
+    winmm = None
+    if sys.platform == "win32":
+        try:
+            winmm = ctypes.windll.winmm
+            winmm.timeBeginPeriod(1)
+        except Exception:
+            winmm = None
+    try:
+        yield
+    finally:
+        if winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+
 def find_receivers() -> list[ReceiverInfo]:
     """Read-only discovery. Opens each vendor collection to read its descriptor."""
     require_hid()
@@ -602,37 +636,38 @@ class HydraController:
         last_full = start
         max_groups = max(1, (MAX_CHUNKS * CHUNK - len(KEY_LEDS)) // 4)
         try:
-            while not self._stop.is_set():
-                frame_start = time.perf_counter()
-                t_ms = (frame_start - start) * 1000.0
-                colors = engine.frame(state, t_ms)
+            with _high_res_timer():
+                while not self._stop.is_set():
+                    frame_start = time.perf_counter()
+                    t_ms = (frame_start - start) * 1000.0
+                    colors = engine.frame(state, t_ms)
 
-                # Keyframe (68 keys + the 28 unmapped matrix slots held black)
-                # every few seconds. The first frame is a normal 6-chunk frame.
-                full_due = (frame_start - last_full) >= KEYFRAME_INTERVAL_S
-                groups = group_leds(colors, max_groups, KEY_LEDS)
-                if full_due:
-                    groups.append(((0, 0, 0), list(UNMAPPED)))
-                    last_full = frame_start
+                    # Keyframe (68 keys + the 28 unmapped matrix slots held black)
+                    # every few seconds. The first frame is a normal 6-chunk frame.
+                    full_due = (frame_start - last_full) >= KEYFRAME_INTERVAL_S
+                    groups = group_leds(colors, max_groups, KEY_LEDS)
+                    if full_due:
+                        groups.append(((0, 0, 0), list(UNMAPPED)))
+                        last_full = frame_start
 
-                chunks = build_chunks(encode_groups(groups))
-                digest = hash(b"".join(chunks))
-                static = state.effect in ("solid", "per_key", "off")
+                    chunks = build_chunks(encode_groups(groups))
+                    digest = hash(b"".join(chunks))
+                    static = state.effect in ("solid", "per_key", "off")
 
-                # Static colours are refreshed at 1 Hz, not at the animation rate.
-                if static and digest == last_hash and (frame_start - last_send) < 1.0:
-                    time.sleep(0.05)
-                    continue
+                    # Static colours are refreshed at 1 Hz, not at the animation rate.
+                    if static and digest == last_hash and (frame_start - last_send) < 1.0:
+                        time.sleep(0.015)
+                        continue
 
-                self.send_chunks(chunks)
-                self.frames_sent += 1
-                last_hash = digest
-                last_send = frame_start
+                    self.send_chunks(chunks)
+                    self.frames_sent += 1
+                    last_hash = digest
+                    last_send = frame_start
 
-                budget = len(chunks) / self.chunks_per_sec
-                elapsed = time.perf_counter() - frame_start
-                if budget > elapsed:
-                    time.sleep(budget - elapsed)
+                    budget = len(chunks) / self.chunks_per_sec
+                    elapsed = time.perf_counter() - frame_start
+                    if budget > elapsed:
+                        time.sleep(budget - elapsed)
         except Exception as exc:  # noqa: BLE001
             self.last_error = str(exc)
             if on_error:

@@ -75,7 +75,8 @@ optional screen-sync and music-reactive effects.
 1. Download **`PortronicsHydra10.exe`** (or **`PortronicsHydra10-Setup.exe`**) from the [GitHub Releases](https://github.com/ghoshshovon80-lang/portronics-hydra-10/releases) page.
 2. Plug in your **2.4 GHz USB receiver** and switch the Hydra 10 keyboard to **2.4 GHz mode**.
 3. Double-click `PortronicsHydra10.exe` — no Python installation is required.
-   - **System Tray:** Minimizing or closing (`✕`) sends the app to the **Windows System Tray** so lighting and host-side key bindings stay active. Click the tray icon to reopen, or right-click $\rightarrow$ **Exit** to quit completely.
+   - **Single-Instance & System Tray:** Launching the app when it is already open focuses the existing window instead of creating duplicates. Minimizing or closing (`✕`) sends the app to the **Windows System Tray** so lighting, auto-reconnect, and host-side key bindings stay active; click the tray icon to reopen, or right-click $\rightarrow$ **Exit** to quit completely.
+   - **Hot-Plug Auto-Reconnect:** Automatically detects when the `3554:FA09` 2.4 GHz receiver is plugged back in or switched back to 2.4 GHz mode without restarting the app.
    - *(Note: If Windows Defender / SmartScreen warns about an unsigned app, click **More info $\rightarrow$ Run anyway**. On PCs with **Smart App Control** enabled, run from Python source using `launchers/Launch Hydra 10 RGB.cmd` instead.)*
 
 ### Double-click launcher (from source)
@@ -256,8 +257,7 @@ python -m backend.rgb_controller --allow-write --effect rainbow --rate fast --se
 - **Music/screen sync is host-side and limited to ~8-10 FPS.** Both were
   verified on hardware, but they are sampled/analysed on the PC and streamed;
   they are not firmware features and can look steppy on fast material.
-- **Wired mode is not implemented/tested.** The wired board is reported as
-  `258A:010C` with a different, 520-byte protocol. Ask before switching.
+- **Wired mode (`258A:010C`) is excluded by design.** The wired board enumerates on usage page `0xFF00` with a 520-byte `RID=0x06` Feature protocol and has no `0xFF02` / `0x13` (`0x88`) interface, so it is intentionally excluded to keep the strict `0x88`-only safety model intact.
 - **Bluetooth** is not supported by this receiver.
 
 ---

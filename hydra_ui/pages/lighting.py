@@ -84,7 +84,7 @@ class LightingPage(QWidget):
         self._build_ui()
         self.apply_state_to_ui()
         self._meter_timer = QTimer(self)
-        self._meter_timer.setInterval(100)
+        self._meter_timer.setInterval(33)
         self._meter_timer.timeout.connect(self._update_meters)
         self._meter_timer.start()
         self._update_extras_status()
