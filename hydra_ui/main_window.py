@@ -49,6 +49,7 @@ class DiscoveryThread(QThread):
     def run(self):
         try:
             infos = [r for r in core.find_receivers() if r.output_ok]
+            infos.sort(key=lambda r: (0 if r.is_wired else 1))
             self.done.emit(infos, None)
         except Exception as exc:  # noqa: BLE001
             self.done.emit([], str(exc))
@@ -108,6 +109,8 @@ class MainWindow(QMainWindow):
         self._last_frames = 0
         self._last_fps_time = time.perf_counter()
         self._fps: float | None = None
+        self._last_signature: tuple = ()
+        self._resume_after_switch = False
         self._quitting = False
         self._tray_notified = False
         self._tray: QSystemTrayIcon | None = None
@@ -120,12 +123,12 @@ class MainWindow(QMainWindow):
         self._setup_tray()
         self.apply_theme("dark")
         self._timer = QTimer(self)
-        self._timer.setInterval(500)
+        self._timer.setInterval(250)
         self._timer.timeout.connect(self._update_stats)
         self._timer.start()
 
         self._hotplug_timer = QTimer(self)
-        self._hotplug_timer.setInterval(2000)
+        self._hotplug_timer.setInterval(1500)
         self._hotplug_timer.timeout.connect(self._check_hotplug)
         self._hotplug_timer.start()
 
@@ -181,12 +184,13 @@ class MainWindow(QMainWindow):
         lay.addWidget(body, 1)
 
         self.lighting_page.startRequested.connect(self.start_stream)
-        self.lighting_page.stopRequested.connect(self.stop_stream)
+        self.lighting_page.stopRequested.connect(lambda: self.stop_stream(manual=True))
         self.lighting_page.stockRequested.connect(self.return_to_stock)
         self.settings_page.startRequested.connect(self.start_stream)
-        self.settings_page.stopRequested.connect(self.stop_stream)
+        self.settings_page.stopRequested.connect(lambda: self.stop_stream(manual=True))
         self.settings_page.reconnectRequested.connect(self.discover)
         self.settings_page.rateChanged.connect(self._set_rate)
+        self.settings_page.wiredOrderChanged.connect(self._set_wired_order)
 
         lay.addWidget(self._build_status_strip())
 
@@ -206,9 +210,9 @@ class MainWindow(QMainWindow):
         name = QLabel("Hydra 10 RGB")
         name.setObjectName("DeviceName")
         name_box.addWidget(name)
-        sub = QLabel("Hydra  10 · 3554:FA09")
-        sub.setObjectName("Faint")
-        name_box.addWidget(sub)
+        self.device_sub = QLabel("Hydra 10 · USB Wired / 2.4 GHz")
+        self.device_sub.setObjectName("Faint")
+        name_box.addWidget(self.device_sub)
         lay.addLayout(name_box)
 
         dot_row = QHBoxLayout()
@@ -274,11 +278,11 @@ class MainWindow(QMainWindow):
         strip.setFixedHeight(32)
         lay = QHBoxLayout(strip)
         lay.setContentsMargins(18, 0, 18, 0)
-        left = QLabel("Preview only · command 0x88 · no persistent writes")
-        left.setObjectName("Faint")
-        lay.addWidget(left)
+        self.status_left = QLabel("Preview only · transient 0x08 / 0x88 · no persistent writes")
+        self.status_left.setObjectName("Faint")
+        lay.addWidget(self.status_left)
         lay.addStretch(1)
-        self.stats_label = QLabel("frames 0 · chunks 0")
+        self.stats_label = QLabel("frames 0 · packets 0")
         self.stats_label.setObjectName("Mono")
         lay.addWidget(self.stats_label)
         return strip
@@ -309,12 +313,13 @@ class MainWindow(QMainWindow):
         self.apply_theme("light" if self.theme_name == "dark" else "dark")
 
     # ------------------------------------------------------------------
-    # Discovery
+    # Discovery & seamless hot-plug switching
     # ------------------------------------------------------------------
-    def discover(self):
+    def discover(self, resume_stream: bool = False):
         if self.controller is not None:
-            self.stop_stream()
-        self.device_status.setText("Finding receiver…")
+            self.stop_stream(manual=False)
+        self._resume_after_switch = resume_stream
+        self.device_status.setText("Finding Hydra 10…")
         self.dot.setStyleSheet("color: #9A9AA5; font-size: 12px;")
         self.lighting_page.start_btn.setEnabled(False)
         self.settings_page.start_btn.setEnabled(False)
@@ -323,27 +328,41 @@ class MainWindow(QMainWindow):
         self._thread.start()
 
     def _on_discovery(self, infos, err):
+        self._last_signature = core.connected_signature()
+        resume = self._resume_after_switch
+        self._resume_after_switch = False
         if infos:
             info = infos[0]
             self.receiver_info = info
             self.device_ok = True
             self.banner.setVisible(False)
-            self.device_status.setText("Connected · report 0x13")
+            self.device_sub.setText(f"{info.mode_label} · {info.vid:04X}:{info.pid:04X}")
+            if info.is_wired:
+                self.device_status.setText("Connected · USB Wired (0x06)")
+                self.status_left.setText("USB Wired · transient cmd 0x08 · no persistent writes")
+                self.lighting_page.set_page_status("USB Wired ready · preview only")
+            else:
+                self.device_status.setText("Connected · 2.4 GHz (0x13)")
+                self.status_left.setText("2.4 GHz dongle · transient cmd 0x88 · no persistent writes")
+                self.lighting_page.set_page_status("2.4 GHz ready · preview only")
             self.dot.setStyleSheet(f"color: {self._tokens['ok']}; font-size: 12px;")
             self.lighting_page.start_btn.setEnabled(True)
             self.settings_page.start_btn.setEnabled(True)
-            self.lighting_page.set_page_status("Receiver ready · preview only")
             self.settings_page.set_device(info, True, None)
+            if resume:
+                self.start_stream(skip_confirm=True)
         else:
             self.receiver_info = None
             self.device_ok = False
-            self.device_status.setText("Receiver not found")
+            self.device_sub.setText("Hydra 10 · USB Wired / 2.4 GHz")
+            self.device_status.setText("Device not found")
+            self.status_left.setText("Preview only · transient 0x08 / 0x88 · no persistent writes")
             self.dot.setStyleSheet(f"color: {self._tokens['danger']}; font-size: 12px;")
             self.lighting_page.start_btn.setEnabled(False)
             self.settings_page.start_btn.setEnabled(False)
             self.show_banner(
-                "Hydra 10 receiver not found. Plug in the 2.4 GHz dongle, "
-                "switch the keyboard to 2.4 GHz mode, then press Reconnect."
+                "Hydra 10 not found. Plug in the USB cable (Wired mode) or 2.4 GHz dongle, "
+                "then press Reconnect."
                 + (f"  ({err})" if err else "")
             )
             self.settings_page.set_device(None, False, err)
@@ -351,21 +370,49 @@ class MainWindow(QMainWindow):
     def _check_hotplug(self):
         if self._quitting or (self._thread is not None and self._thread.isRunning()):
             return
-        present = core.has_receiver_present()
-        if not self.device_ok and present:
-            self.discover()
-        elif self.device_ok and self.controller is None and not present:
-            self.receiver_info = None
-            self.device_ok = False
-            self.device_status.setText("Receiver not found")
-            self._paint_status_dot()
-            self.lighting_page.start_btn.setEnabled(False)
-            self.settings_page.start_btn.setEnabled(False)
-            self.show_banner(
-                "Hydra 10 receiver unplugged. Replug the 2.4 GHz dongle and switch "
-                "the keyboard to 2.4 GHz mode to auto-reconnect."
+        sig = core.connected_signature()
+        if not sig:
+            if self.device_ok or self.controller is not None:
+                was_streaming = (self.controller is not None) or self._resume_after_switch
+                if self.controller is not None:
+                    self.stop_stream(manual=False)
+                self._resume_after_switch = was_streaming
+                self._last_signature = ()
+                self.receiver_info = None
+                self.device_ok = False
+                self.device_sub.setText("Hydra 10 · USB Wired / 2.4 GHz")
+                self.device_status.setText("Device not found")
+                self.status_left.setText("Preview only · transient 0x08 / 0x88 · no persistent writes")
+                self._paint_status_dot()
+                self.lighting_page.start_btn.setEnabled(False)
+                self.settings_page.start_btn.setEnabled(False)
+                self.show_banner(
+                    "Hydra 10 disconnected. Plug in the USB cable or 2.4 GHz dongle to auto-reconnect."
+                )
+                self.settings_page.set_device(None, False, "Device unplugged")
+            return
+
+        # New hardware appeared while disconnected
+        if not self.device_ok:
+            self.discover(resume_stream=self._resume_after_switch)
+            return
+
+        # Hardware topology changed while connected (e.g. switched Wired USB <-> 2.4 GHz)
+        if sig != self._last_signature:
+            has_wired = any(vid == core.WIRED_VID for vid, _, _ in sig)
+            cur_wired = bool(self.receiver_info and self.receiver_info.is_wired)
+            cur_present = bool(
+                self.receiver_info
+                and any(
+                    vid == self.receiver_info.vid and pid == self.receiver_info.pid
+                    for vid, pid, _ in sig
+                )
             )
-            self.settings_page.set_device(None, False, "Receiver unplugged")
+            if (has_wired != cur_wired) or not cur_present:
+                was_streaming = self.controller is not None
+                self.discover(resume_stream=was_streaming)
+            else:
+                self._last_signature = sig
 
     def _paint_status_dot(self):
         if not hasattr(self, "_tokens"):
@@ -383,11 +430,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Streaming
     # ------------------------------------------------------------------
-    def start_stream(self):
+    def start_stream(self, skip_confirm: bool = False):
         if self.controller is not None:
             return
         if not self.device_ok or self.receiver_info is None:
-            self.show_banner("No receiver is available. Press Reconnect after replugging the dongle.")
+            self.show_banner("No Hydra 10 device available. Connect via USB cable or 2.4 GHz dongle.")
             return
         if self.state.effect == "music" and not (
             self.lighting_page.audio and self.lighting_page.audio.running
@@ -395,7 +442,7 @@ class MainWindow(QMainWindow):
             if not self.lighting_page.enable_audio():
                 self.state.effect = "solid"
                 self.lighting_page.apply_state_to_ui()
-        if not dialogs.StartConfirmDialog.ask(self):
+        if not skip_confirm and not dialogs.StartConfirmDialog.ask(self, info=self.receiver_info):
             return
         try:
             ctrl = core.HydraController(self.receiver_info, rate=self.rate_profile)
@@ -410,7 +457,10 @@ class MainWindow(QMainWindow):
             self._fps = None
             self.lighting_page.set_streaming(True)
             self.settings_page.set_streaming(True)
-            self.lighting_page.set_page_status("Streaming · command 0x88")
+            if self.receiver_info.is_wired:
+                self.lighting_page.set_page_status("Streaming · USB Wired (0x08)")
+            else:
+                self.lighting_page.set_page_status("Streaming · 2.4 GHz (0x88)")
             self.settings_page.set_device(self.receiver_info, True, None)
             if self._tray_stop_action is not None:
                 self._tray_stop_action.setEnabled(True)
@@ -425,7 +475,13 @@ class MainWindow(QMainWindow):
         if self.controller is not None:
             self.controller.set_rate(self.rate_profile)
 
-    def stop_stream(self):
+    def _set_wired_order(self, order: str):
+        """Change wired RGB/GRB byte order live."""
+        self.state.wired_order = order if order in core.WIRED_CHANNEL_ORDERS else "RGB"
+
+    def stop_stream(self, manual: bool = False):
+        if manual:
+            self._resume_after_switch = False
         if self.controller is not None:
             try:
                 self.controller.stop()
@@ -436,7 +492,8 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self.controller = None
-        self.lighting_page.stop_audio()
+        if manual:
+            self.lighting_page.stop_audio()
         self.lighting_page.set_streaming(False)
         self.settings_page.set_streaming(False)
         self._fps = None
@@ -446,19 +503,24 @@ class MainWindow(QMainWindow):
         self._update_stats()
 
     def return_to_stock(self):
-        self.stop_stream()
+        self.stop_stream(manual=True)
         dialogs.stock_message(self)
 
     def _on_stream_error(self, message: str):
-        self.stop_stream()
+        # If hardware was just unplugged or switched modes, let _check_hotplug auto-reconnect
+        if not core.connected_signature():
+            self.stop_stream(manual=False)
+            self._resume_after_switch = True
+            return
+        self.stop_stream(manual=True)
         self._error = message
         self.show_banner(
-            f"Streaming stopped: {message}  Unplug the receiver, wait 5 seconds, "
+            f"Streaming stopped: {message}  Unplug the cable/dongle, wait 5 seconds, "
             "replug, then press Reconnect."
         )
         QMessageBox.warning(
             self, "Streaming stopped",
-            f"{message}\n\nStop and unplug the receiver, wait 5 seconds, replug, "
+            f"{message}\n\nStop and unplug the cable/receiver, wait 5 seconds, replug, "
             "then check typing and the Fn lighting keys.",
         )
 
@@ -499,9 +561,9 @@ class MainWindow(QMainWindow):
         open_act.triggered.connect(self.restore_from_tray)
         menu.addAction(open_act)
 
-        stop_act = QAction("Stop Lighting (0x88)", self)
+        stop_act = QAction("Stop Lighting", self)
         stop_act.setEnabled(False)
-        stop_act.triggered.connect(self.stop_stream)
+        stop_act.triggered.connect(lambda: self.stop_stream(manual=True))
         menu.addAction(stop_act)
         self._tray_stop_action = stop_act
 
@@ -570,7 +632,8 @@ class MainWindow(QMainWindow):
                 self._tray_notified = True
             return
 
-        self.stop_stream()
+        self.stop_stream(manual=True)
+        self.screen.close()
         self.lighting_page.shutdown()
         self.keybindings_page.shutdown()
         if self._thread is not None and self._thread.isRunning():

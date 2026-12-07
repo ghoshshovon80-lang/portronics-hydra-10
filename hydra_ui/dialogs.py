@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 class StartConfirmDialog(QDialog):
     """Explicit opt-in before the first HID output report."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, info=None):
         super().__init__(parent)
         self.setWindowTitle("Confirm first RGB write")
         self.setModal(True)
@@ -32,19 +32,37 @@ class StartConfirmDialog(QDialog):
         title.setObjectName("PageTitle")
         root.addWidget(title)
 
-        body = QLabel(
-            "This sends HID output reports to the keyboard receiver.<br><br>"
-            "<b>Device</b>&nbsp;&nbsp; Hydra  10 &nbsp; (VID 0x3554 / PID 0xFA09)<br>"
-            "<b>Channel</b>&nbsp; usage page 0xFF02, report 0x13 (19 bytes)<br>"
-            "<b>Command</b>&nbsp; 0x88 only &mdash; live lighting<br><br>"
-            "<b>Why it is safe</b><br>"
-            "• 0x88 is a transient streaming frame, not stored configuration.<br>"
-            "• The config command 0x04 (non-volatile) is not implemented.<br>"
-            "• No firmware, EEPROM, driver or persistent setting is touched.<br><br>"
-            "<b>Rollback</b><br>"
-            "Stop → wait about 2 s → the firmware lighting resumes.<br>"
-            "If needed: unplug the receiver, wait 5 s, replug, test the Fn keys."
-        )
+        wired = bool(getattr(info, "is_wired", False))
+        if wired:
+            body_html = (
+                "This sends transient live-lighting HID reports over USB Wired mode.<br><br>"
+                "<b>Device</b>&nbsp;&nbsp; Hydra 10 &nbsp; (USB Wired · VID 0x258A / PID 0x010C)<br>"
+                "<b>Channel</b>&nbsp; usage page 0xFF00, feature report 0x06 (520 bytes)<br>"
+                "<b>Command</b>&nbsp; 0x08 only &mdash; transient RAM live lighting<br><br>"
+                "<b>Why it is safe</b><br>"
+                "• 0x08 streams transient RAM colours only; nothing is written to flash.<br>"
+                "• Non-volatile config command 0x04 is not implemented.<br>"
+                "• No firmware, EEPROM, driver or persistent setting is touched.<br><br>"
+                "<b>Rollback</b><br>"
+                "Stop → wait about 2 s → firmware lighting resumes.<br>"
+                "If needed: unplug USB cable, wait 5 s, replug, test the Fn keys."
+            )
+        else:
+            body_html = (
+                "This sends HID output reports to the 2.4 GHz keyboard receiver.<br><br>"
+                "<b>Device</b>&nbsp;&nbsp; Hydra 10 &nbsp; (2.4 GHz · VID 0x3554 / PID 0xFA09)<br>"
+                "<b>Channel</b>&nbsp; usage page 0xFF02, report 0x13 (19 bytes)<br>"
+                "<b>Command</b>&nbsp; 0x88 only &mdash; live lighting<br><br>"
+                "<b>Why it is safe</b><br>"
+                "• 0x88 is a transient streaming frame, not stored configuration.<br>"
+                "• The config command 0x04 (non-volatile) is not implemented.<br>"
+                "• No firmware, EEPROM, driver or persistent setting is touched.<br><br>"
+                "<b>Rollback</b><br>"
+                "Stop → wait about 2 s → the firmware lighting resumes.<br>"
+                "If needed: unplug the receiver, wait 5 s, replug, test the Fn keys."
+            )
+
+        body = QLabel(body_html)
         body.setWordWrap(True)
         body.setTextFormat(Qt.RichText)
         root.addWidget(body)
@@ -74,8 +92,8 @@ class StartConfirmDialog(QDialog):
         self.accept()
 
     @staticmethod
-    def ask(parent=None) -> bool:
-        dlg = StartConfirmDialog(parent)
+    def ask(parent=None, info=None) -> bool:
+        dlg = StartConfirmDialog(parent, info=info)
         dlg.exec()
         return dlg._ok
 

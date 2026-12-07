@@ -1,14 +1,11 @@
-# Hydra 10 RGB Control (2.4 GHz receiver)
+# Hydra 10 RGB Control (USB Wired & 2.4 GHz)
 
-Software RGB control for the **Portronics Hydra 10** over its **Compx
-`3554:FA09` 2.4 GHz receiver**, using only the verified live-lighting command
-`0x88` on HID output report `0x13`.
+Dual-mode software RGB control for the **Portronics Hydra 10**:
+- **USB Wired (`258A:010C`):** transient RAM live-streaming command `0x08` on 520-byte HID Feature report `0x06` (`0xFF00` `MI_01&Col06`), supporting **30–60 FPS** animations, low-latency Screen Sync, and beat-reactive Music Sync.
+- **2.4 GHz Wireless (`3554:FA09`):** verified live-lighting command `0x88` on 19-byte HID Output report `0x13` (`0xFF02`).
 
-> **Status: verified working on this unit (2026-11-30; Python 3.15 + 2.4 GHz GUI re-verified 2026-12-07).**
-> Solid colour (RGB order), single-key control, rainbow animation, screen sync,
-> and music-reactive modes were tested on hardware; typing and the Fn lighting
-> controls survived every stop. See `docs/verification.md`. Only command `0x88`
-> was ever sent.
+> **Status: 2.4 GHz verified end-to-end (2026-11-30 & 2026-12-07); USB Wired `0x08` dual-mode & Sync optimizations integrated (2026-12-07).**
+> Neither transport implements non-volatile config command `0x04` or touches firmware/EEPROM — stop streaming and firmware lighting resumes automatically. See `docs/verification.md`.
 
 ---
 
@@ -57,7 +54,7 @@ hydra10-rgb/
 
 - Windows 10/11
 - Python 3.12+ (tested: 3.12.10 with `hidapi`, and 3.15.2 with `hid` + `hidapi.dll`)
-- The 2.4 GHz receiver plugged in, keyboard switched to **2.4 GHz mode**
+- Either a **USB-C cable (Wired mode)** or the **2.4 GHz receiver plugged in** (Bluetooth is not supported)
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -66,17 +63,19 @@ python -m pip install -r requirements.txt
 Core needs `hidapi` (or, on Python 3.15 where `hidapi` has no prebuilt wheel,
 the pure-Python `hid` package paired with the 64-bit `hidapi.dll` in the
 project root; `backend/rgb_controller.py` registers the DLL path and provides
-a `_HidDeviceCompat` adapter while keeping the strict `0x88`-only safety model).
-`PySide6` provides the Qt GUI. `Pillow`, `numpy`, and `soundcard` enable the
-optional screen-sync and music-reactive effects.
+a `_HidDeviceCompat` adapter with `write()` + `send_feature_report()` while
+enforcing transient `0x08` / `0x88`-only safety). `PySide6` provides the Qt GUI.
+`Pillow`, `numpy`, and `soundcard` enable the optional screen-sync and
+music-reactive effects (Screen Sync uses fast Win32 GDI `StretchBlt` on Windows
+with Pillow fallback).
 
 ### Download & Run Without Python (Recommended for End-Users)
 
 1. Download **`PortronicsHydra10.exe`** (or **`PortronicsHydra10-Setup.exe`**) from the [GitHub Releases](https://github.com/ghoshshovon80-lang/portronics-hydra-10/releases) page.
-2. Plug in your **2.4 GHz USB receiver** and switch the Hydra 10 keyboard to **2.4 GHz mode**.
+2. Connect the Hydra 10 keyboard in **USB Wired mode** or plug in your **2.4 GHz USB receiver**.
 3. Double-click `PortronicsHydra10.exe` — no Python installation is required.
    - **Single-Instance & System Tray:** Launching the app when it is already open focuses the existing window instead of creating duplicates. Minimizing or closing (`✕`) sends the app to the **Windows System Tray** so lighting, auto-reconnect, and host-side key bindings stay active; click the tray icon to reopen, or right-click $\rightarrow$ **Exit** to quit completely.
-   - **Hot-Plug Auto-Reconnect:** Automatically detects when the `3554:FA09` 2.4 GHz receiver is plugged back in or switched back to 2.4 GHz mode without restarting the app.
+   - **Seamless Wired ↔ 2.4 GHz Auto-Switch:** Automatically detects `258A:010C` (USB Wired) and `3554:FA09` (2.4 GHz Dongle) hot-plug transitions without restarting the app, and resumes active lighting automatically.
    - *(Note: If Windows Defender / SmartScreen warns about an unsigned app, click **More info $\rightarrow$ Run anyway**. On PCs with **Smart App Control** enabled, run from Python source using `launchers/Launch Hydra 10 RGB.cmd` instead.)*
 
 ### Double-click launcher (from source)
@@ -210,8 +209,7 @@ Animated effects and pacing can be tested without the GUI:
 python -m backend.rgb_controller --allow-write --effect rainbow --rate fast --seconds 10
 ```
 
-`--rate` is `safe` (60 chunks/s) or `fast` (64 chunks/s). Both use only command
-`0x88`; only the timing between chunks changes.
+`--rate` is `safe` (30 FPS USB wired / 60 chunks/s 2.4 GHz) or `fast` (60 FPS USB wired / 64 chunks/s 2.4 GHz). Pass `--order RGB` or `--order GRB` if needed for USB Wired colour channel ordering. Only transient live-lighting packets (`0x08` / `0x88`) are transmitted.
 
 ---
 
@@ -236,29 +234,23 @@ python -m backend.rgb_controller --allow-write --effect rainbow --rate fast --se
   is applied in software by scaling RGB.
 - **No hardware effect selection.** Firmware effects are chosen by a config
   write (`0x04`), which is forbidden here. All effects are host-streamed.
-- **2.4 GHz is slow.** A full-board frame is 72–96 bytes and must be chunked;
-  expect **~8–10 FPS** for animations. Static colours look best. The receiver
-  accepts about 64 chunks/s, so this is a radio limit, not host CPU.
-- **Frame-rate setting.** Settings → Keyboard & Connection offers **Safe**
-  (60 chunks/s, default) and **Fast** (64 chunks/s, the measured ceiling).
-  Fast is worth roughly +1 FPS; pushing past it drops chunks. The on-screen
-  preview is separate and runs at 30 FPS.
+- **USB Wired vs 2.4 GHz throughput.** USB Wired (`258A:010C`) streams single
+  520-byte Feature reports at **30 FPS (`safe`) / 60 FPS (`fast`)**, enabling
+  fluid animations, low-overhead Win32 GDI Screen Sync, and ~11.6 ms hop
+  Music Sync. Over the **2.4 GHz dongle (`3554:FA09`)**, full-board frames
+  must be chunked over RF (6–7 chunks/frame, ~64 chunks/s ceiling), limiting
+  animations to **~8–10 FPS**.
+- **Wired colour order setting.** Settings → Keyboard & connection provides a
+  live **Wired colour order** (`RGB` default / `GRB` alternate) toggle for
+  USB Wired mode.
 - **No onboard remapping or macros.** The verified protocol is lighting-only,
   and the Hydra 10 stores no per-key assignments. The Key Bindings page is a
   host-side Windows remapper; it is not a firmware feature and does not follow
   the keyboard to another PC.
 - **Backlight sleep is firmware-controlled.** The board turns its lighting off
-  after a period with no key presses. A continuous-stream test (13 minutes of
-  clean frames, lighting observed off at ~9.5 minutes) did **not** reset that
-  timer, so the app cannot extend or disable it. Press any key to wake the
-  board; `Fn + X` turns lighting off and `Fn + \` turns it on and cycles modes.
-  The dashboard shows this as a disabled, labelled field rather than pretending
-  it is adjustable.
-- **Music/screen sync is host-side and limited to ~8-10 FPS.** Both were
-  verified on hardware, but they are sampled/analysed on the PC and streamed;
-  they are not firmware features and can look steppy on fast material.
-- **Wired mode (`258A:010C`) is excluded by design.** The wired board enumerates on usage page `0xFF00` with a 520-byte `RID=0x06` Feature protocol and has no `0xFF02` / `0x13` (`0x88`) interface, so it is intentionally excluded to keep the strict `0x88`-only safety model intact.
-- **Bluetooth** is not supported by this receiver.
+  after a period with no key presses. Press any key to wake the board;
+  `Fn + X` turns lighting off and `Fn + \` turns it on and cycles modes.
+- **Bluetooth** is not supported.
 
 ---
 

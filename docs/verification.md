@@ -321,20 +321,21 @@ Environment: Windows 11, Python 3.15.2, `hid` (`1.0.9`) + 64-bit `hidapi.dll`
 
 ## Single-instance lock, hot-plug & latency optimizations — 2026-12-07
 
-- **Single-instance IPC (`QLocalServer` / `QLocalSocket`):** Verified in offscreen
-  Qt testing that a second launch signals the running server and restores/focuses
-  the existing `MainWindow` instead of opening a duplicate window.
-- **Hot-plug auto-reconnect:** Added `has_receiver_present()` (`hid.enumerate`)
-  polling every 2 s in `MainWindow` to detect `3554:FA09` unplug/replug cleanly.
-- **Timing & Sync optimizations:**
-  - Enabled 1 ms Windows multimedia timer resolution (`winmm.timeBeginPeriod(1)`)
-    during active streaming and tightened idle static poll to 15 ms.
-  - Optimized `ScreenSampler` (resize to `36×10` before RGB conversion, 60 ms TTL,
-    precomputed key sample coordinates).
-  - Optimized `AudioReactive` (1024-frame Hanning-windowed FFT, precomputed band
-    masks, RMS band energy with asymmetric attack/decay smoothing, 30 Hz UI meters).
-- **Wired mode (`258A:010C`):** Intentionally excluded because its `0xFF00` 520-byte
-  Feature descriptor does not expose `0xFF02` / `0x13` (`0x88`).
+- **Single-instance lock & system tray (`2026-12-07`):** Verified in offscreen
+  Qt testing and compiled `dist/PortronicsHydra10.exe` runs that a second launch
+  signals the running `QLocalServer` and focuses the existing `MainWindow`.
+- **Dual-mode USB Wired (`258A:010C`) + 2.4 GHz (`3554:FA09`) (`2026-12-07`):**
+  - `--info` detected `258A:010C` (`MI_01&Col06`, `0xFF00`, Feature `0x06` = 519B payload / 520B report) safely alongside `3554:FA09` (`0xFF02`, Output `0x13` = 19B).
+  - `--dry-run --solid 22d3ee` verified both `2.4 GHz` (`0x88`, 6 chunks, 120 bytes) and `USB Wired` (`0x06 0x08 0x00 0x00 0x01 0x00 0x7a 0x01`, 520B Feature report).
+  - Live USB Wired `0x08` tests on hardware:
+    - `--allow-write --solid 22d3ee --seconds 0.5`: `frames=1 packets_or_chunks=1`, clean stop.
+    - `--allow-write --effect rainbow_wave --rate fast --seconds 1.0`: `frames=59 packets_or_chunks=59` (**59 FPS measured**), clean stop.
+  - Strictly transient `0x08` (wired) and `0x88` (2.4 GHz) only; non-volatile config `0x04` remains unimplemented and forbidden.
+- **Sync & rendering optimizations (`2026-12-07`):**
+  - Enabled 1 ms Windows multimedia timer resolution (`winmm.timeBeginPeriod(1)`).
+  - Added Win32 GDI `StretchBlt` into reusable `36×10` DIBSection (`_Win32ScreenGrabber`, `gdi_active=True`, 68 key samples) with Pillow fallback.
+  - Upgraded `AudioReactive` to 512-sample (~11.6 ms) blocks feeding a 1024-sample sliding Hann ring buffer with adaptive decaying peak gain and beat transient boost.
+  - Benchmarked `EffectEngine` (`rainbow_wave`): 60 frames in 3.17 ms (`0.053 ms/frame`).
 
 
 

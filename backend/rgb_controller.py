@@ -1,20 +1,25 @@
 """
-Portronics Hydra 10 - 2.4 GHz receiver RGB controller.
+Portronics Hydra 10 - Dual-Mode RGB controller (USB Wired + 2.4 GHz Receiver).
 
 SAFETY MODEL
 ------------
-* Only one command family is implemented: 0x88 (live lighting), sent on HID
-  output report 0x13 of usage page 0xFF02.
-* There is no generic "send bytes" entry point. The packet builder hard-codes
-  0x88 and asserts it on every chunk.
-* The config command 0x04 (non-volatile, can break typing) is not implemented.
-* The 7-byte feature report 0x06 on usage page 0xFF04 is never opened.
+* Only transient RAM live-lighting commands are implemented:
+  - 2.4 GHz wireless receiver (3554:FA09): command 0x88 on HID output report
+    0x13 of usage page 0xFF02.
+  - USB Wired mode (258A:010C): transient stream command 0x08 on 520-byte HID
+    feature report 0x06 of usage page 0xFF00 (MI_01&Col06).
+* There is no generic "send bytes" entry point. Packet builders hard-code and
+  assert the transient command bytes (0x88 wireless / 0x08 wired) on every frame.
+* Non-volatile config write command 0x04 (which can break typing) is NEVER
+  implemented or sent.
+* The 7-byte feature report 0x06 on wireless 0xFF04 and non-streaming wired
+  collections (Col03 / Col05) are never opened.
 * No firmware, EEPROM, driver, or persistent setting is touched.
 * Nothing is sent unless the caller opts in with allow_write=True (CLI:
   --allow-write, GUI: explicit confirmation dialog).
 
-The 0x88 frame is a streaming overlay: stop sending, and the keyboard's own
-firmware effect resumes. See rollback.md.
+Both 0x88 (2.4 GHz) and 0x08 (USB Wired) are transient streaming overlays:
+stop sending, and the keyboard's own firmware effect resumes. See rollback.md.
 """
 
 from __future__ import annotations
@@ -67,6 +72,9 @@ class _HidDeviceCompat:
     def write(self, data: bytes | bytearray) -> int:
         return self._dev.write(bytes(data))
 
+    def send_feature_report(self, data: bytes | bytearray) -> int:
+        return self._dev.send_feature_report(bytes(data))
+
     def close(self) -> None:
         if self._dev is not None:
             try:
@@ -83,23 +91,45 @@ def _new_hid_device():
 # --------------------------------------------------------------------------
 VID = 0x3554
 PID = 0xFA09
+WIRED_VID = 0x258A
+WIRED_PID = 0x010C
+WIRED_USAGE_PAGE = 0xFF00
 PRODUCT_HINT = "Hydra"
 
+SUPPORTED_DEVICES: tuple[tuple[int, int, str], ...] = (
+    (WIRED_VID, WIRED_PID, "wired_usb"),
+    (VID, PID, "wireless_24g"),
+)
+
+# 2.4 GHz wireless dongle (3554:FA09) constants
 REPORT_ID = 0x13
 PAYLOAD_SIZE = 19          # bytes after the report ID
 CHUNK = 14                 # lighting payload bytes per chunk
-CMD_LIGHTING = 0x88        # the only command this module can emit
+CMD_LIGHTING = 0x88        # the only wireless command this module can emit
 CHUNKS_PER_SEC = 60        # measured clean ceiling is ~64
 CHUNK_GAP_S = 0.013        # start-to-start
 MAX_CHUNKS = 7             # 7 colours + 68 keys = 96 bytes = 7 chunks
 KEYFRAME_INTERVAL_S = 3.0  # full 96-slot refresh (unmapped slots black)
 
-# Pacing profiles. The 2.4 GHz dongle is the bottleneck, not the host: a
-# full-board frame is 6-7 chunks and the measured clean ceiling is ~64
-# chunks/s, so ~8.6-10.7 FPS is the practical maximum.
+# USB Wired mode (258A:010C) transient live-streaming constants
+WIRED_REPORT_ID = 0x06
+WIRED_PAYLOAD_SIZE = 519   # descriptor Feature size (520 bytes total w/ RID)
+WIRED_PACKET_SIZE = 520    # 8-byte header + interleaved RGB triplets
+CMD_WIRED_STREAM = 0x08    # transient RAM live-stream command only (no 0x04)
+WIRED_HEADER = bytes((WIRED_REPORT_ID, CMD_WIRED_STREAM, 0x00, 0x00, 0x01, 0x00, 0x7A, 0x01))
+_ZERO_WIRED = bytes(WIRED_PACKET_SIZE)
+WIRED_CHANNEL_ORDERS = ("RGB", "GRB")
+
+# Pacing profiles.
+# - 2.4 GHz dongle is chunk-rate limited (~64 chunks/s -> ~8.6-10.7 FPS).
+# - USB Wired streams single 520-byte feature frames (30 or 60 FPS).
 RATE_PROFILES: dict[str, tuple[int, float]] = {
     "safe": (60, 0.013),   # default; ~8.6 FPS full board, ~10 FPS solid
     "fast": (64, 0.012),   # measured ceiling; ~9.1 FPS full board
+}
+WIRED_RATE_PROFILES: dict[str, tuple[int, float]] = {
+    "safe": (30, 1.0 / 30.0),   # smooth 30 FPS USB wired streaming
+    "fast": (60, 1.0 / 60.0),   # 60 FPS max responsiveness for Screen/Music sync
 }
 
 # --------------------------------------------------------------------------
@@ -156,6 +186,11 @@ UNMAPPED = [i for i in range(96) if i not in KEY_LED_SET]
 
 assert len(KEYS) == 68, "layout must contain 68 keys"
 assert len(set(KEY_LEDS)) == 68, "duplicate LED index in layout"
+
+_KEY_GEO: tuple[tuple[int, int, float, float], ...] = tuple(
+    (k.led, k.row, k.col, math.hypot(k.col - 0.5, (k.row - 2) / 4))
+    for k in KEYS
+)
 
 # --------------------------------------------------------------------------
 # Colour helpers
@@ -298,6 +333,36 @@ def describe_chunks(chunks: list[bytes]) -> str:
 
 
 # --------------------------------------------------------------------------
+# Wired USB frame building (0x08 transient RAM stream only)
+# --------------------------------------------------------------------------
+def build_wired_frame(
+    colors: list[tuple[int, int, int]],
+    order: str = "RGB",
+    buf: bytearray | None = None,
+) -> bytearray:
+    """Build a 520-byte transient live-stream Feature report (cmd 0x08) for 258A:010C."""
+    pkt = buf if buf is not None else bytearray(WIRED_PACKET_SIZE)
+    if len(pkt) != WIRED_PACKET_SIZE:
+        raise ValueError(f"wired packet buffer must be {WIRED_PACKET_SIZE} bytes")
+    pkt[:] = _ZERO_WIRED
+    pkt[0:8] = WIRED_HEADER
+    swap_rg = order.upper() == "GRB"
+    limit = min(len(colors), 96)
+    for idx in range(limit):
+        r, g, b = colors[idx]
+        off = 8 + idx * 3
+        if swap_rg:
+            pkt[off] = g & 0xFF
+            pkt[off + 1] = r & 0xFF
+        else:
+            pkt[off] = r & 0xFF
+            pkt[off + 1] = g & 0xFF
+        pkt[off + 2] = b & 0xFF
+    assert pkt[0] == WIRED_REPORT_ID and pkt[1] == CMD_WIRED_STREAM
+    return pkt
+
+
+# --------------------------------------------------------------------------
 # Effects
 # --------------------------------------------------------------------------
 EFFECTS = ("off", "solid", "breathing", "spectrum", "rainbow", "rainbow_wave",
@@ -312,6 +377,7 @@ class LightingState:
     speed: int = 50
     per_key: dict[int, str] = field(default_factory=dict)
     max_chunks: int = MAX_CHUNKS
+    wired_order: str = "RGB"
     # music values written by the optional audio thread
     level: float = 0.0
     bass: float = 0.0
@@ -327,11 +393,22 @@ class EffectEngine:
 
     def __init__(self, screen_sampler: Callable[[], list[tuple[int, int, int]]] | None = None):
         self._screen = screen_sampler
+        self._hex_cache: dict[str, tuple[int, int, int]] = {}
+
+    def _rgb_cached(self, hex_color: str) -> tuple[int, int, int]:
+        rgb = self._hex_cache.get(hex_color)
+        if rgb is None:
+            rgb = hex_to_rgb(hex_color)
+            if len(self._hex_cache) > 256:
+                self._hex_cache.clear()
+            self._hex_cache[hex_color] = rgb
+        return rgb
 
     def frame(self, state: LightingState, t_ms: float) -> list[tuple[int, int, int]]:
         out = [(0, 0, 0)] * 96
-        base = hex_to_rgb(state.color)
+        base = self._rgb_cached(state.color)
         b = state.brightness
+        bk = max(0.0, min(100.0, b)) / 100.0
         sf = state.speed_factor()
         effect = state.effect
 
@@ -340,52 +417,73 @@ class EffectEngine:
 
         if effect == "screen" and self._screen is not None:
             sampled = self._screen()
-            for k, rgb in zip(KEYS, sampled):
-                out[k.led] = scale(rgb, b)
+            for k, (r, g, bl) in zip(KEYS, sampled):
+                out[k.led] = (int(round(r * bk)), int(round(g * bk)), int(round(bl * bk)))
             return out
 
         if effect == "music":
             level = max(0.0, min(1.0, state.level))
             # low frequencies -> red, mids -> green, highs -> blue, scaled by level
-            out_rgb = (
-                int(min(255, state.bass * 255 * 1.2)),
-                int(min(255, state.mid * 255 * 1.2)),
-                int(min(255, state.treble * 255 * 1.2)),
-            )
-            dim = 0.15 + 0.85 * level
-            return [scale(out_rgb, b * dim)] * 96
+            dim = bk * (0.15 + 0.85 * level)
+            mr = int(min(255, state.bass * 255 * 1.2) * dim)
+            mg = int(min(255, state.mid * 255 * 1.2) * dim)
+            mb = int(min(255, state.treble * 255 * 1.2) * dim)
+            return [(mr, mg, mb)] * 96
 
         if effect == "per_key":
             for led, value in list(state.per_key.items()):
                 if 0 <= led < 96:
-                    out[led] = scale(hex_to_rgb(value), b)
+                    r, g, bl = self._rgb_cached(value)
+                    out[led] = (int(round(r * bk)), int(round(g * bk)), int(round(bl * bk)))
             return out
 
-        for key in KEYS:
-            if effect == "solid":
-                rgb = base
-            elif effect == "breathing":
-                phase = (t_ms * 0.001 * sf) % (2 * math.pi)
-                wave = (math.sin(phase) + 1) / 2
-                rgb = scale(base, b * (0.08 + 0.92 * wave))
-                out[key.led] = rgb
-                continue
-            elif effect == "spectrum":
-                rgb = hsv_to_rgb((t_ms * 0.06 * sf) % 360, 1, 1)
-            elif effect == "rainbow":
-                rgb = hsv_to_rgb((key.col * 360 + t_ms * 0.03 * sf) % 360, 1, 1)
-            elif effect == "rainbow_wave":
-                rgb = hsv_to_rgb((key.row * 40 + key.col * 220 + t_ms * 0.08 * sf) % 360, 0.95, 1)
-            elif effect == "pulse":
-                dist = math.hypot(key.col - 0.5, (key.row - 2) / 4)
-                phase = t_ms * 0.0035 * sf - dist * 4.2
-                wave = (math.sin(phase) + 1) / 2
-                rgb = scale(base, b * (0.06 + 0.94 * wave))
-                out[key.led] = rgb
-                continue
-            else:
-                rgb = base
-            out[key.led] = scale(rgb, b)
+        br, bg, bb = base
+        if effect == "solid":
+            c = (int(round(br * bk)), int(round(bg * bk)), int(round(bb * bk)))
+            for led, _, _, _ in _KEY_GEO:
+                out[led] = c
+            return out
+
+        if effect == "breathing":
+            phase = (t_ms * 0.001 * sf) % (2 * math.pi)
+            wave = (math.sin(phase) + 1) * 0.5
+            k = bk * (0.08 + 0.92 * wave)
+            c = (int(round(br * k)), int(round(bg * k)), int(round(bb * k)))
+            for led, _, _, _ in _KEY_GEO:
+                out[led] = c
+            return out
+
+        if effect == "spectrum":
+            rgb = scale(hsv_to_rgb((t_ms * 0.06 * sf) % 360, 1, 1), b)
+            for led, _, _, _ in _KEY_GEO:
+                out[led] = rgb
+            return out
+
+        if effect == "rainbow":
+            t_shift = t_ms * 0.03 * sf
+            for led, _, col, _ in _KEY_GEO:
+                r, g, bl = hsv_to_rgb((col * 360 + t_shift) % 360, 1, 1)
+                out[led] = (int(round(r * bk)), int(round(g * bk)), int(round(bl * bk)))
+            return out
+
+        if effect == "rainbow_wave":
+            t_shift = t_ms * 0.08 * sf
+            for led, row, col, _ in _KEY_GEO:
+                r, g, bl = hsv_to_rgb((row * 40 + col * 220 + t_shift) % 360, 0.95, 1)
+                out[led] = (int(round(r * bk)), int(round(g * bk)), int(round(bl * bk)))
+            return out
+
+        if effect == "pulse":
+            t_phase = t_ms * 0.0035 * sf
+            for led, _, _, dist in _KEY_GEO:
+                wave = (math.sin(t_phase - dist * 4.2) + 1) * 0.5
+                k = bk * (0.06 + 0.94 * wave)
+                out[led] = (int(round(br * k)), int(round(bg * k)), int(round(bb * k)))
+            return out
+
+        c = (int(round(br * bk)), int(round(bg * bk)), int(round(bb * bk)))
+        for led, _, _, _ in _KEY_GEO:
+            out[led] = c
         return out
 
 
@@ -435,16 +533,34 @@ class ReceiverInfo:
     output_ok: bool
     reports: dict[int, dict[str, int]]
     descriptor_hex: str
+    vid: int = VID
+    pid: int = PID
+    transport: str = "wireless_24g"
+
+    @property
+    def is_wired(self) -> bool:
+        return self.transport == "wired_usb"
+
+    @property
+    def mode_label(self) -> str:
+        return "USB Wired" if self.is_wired else "2.4 GHz Dongle"
 
     def summary(self) -> str:
+        if self.is_wired:
+            rep_line = f"report 0x06  : {self.reports.get(WIRED_REPORT_ID, {})}"
+            chan = "OK (519-byte feature 0x08)" if self.output_ok else "NOT FOUND"
+        else:
+            rep_line = f"report 0x13  : {self.reports.get(REPORT_ID, {})}"
+            chan = "OK (19-byte output 0x88)" if self.output_ok else "NOT FOUND"
         lines = [
             f"product      : {self.product}",
             f"manufacturer : {self.manufacturer}",
-            f"VID:PID      : {VID:04X}:{PID:04X}",
+            f"mode         : {self.mode_label}",
+            f"VID:PID      : {self.vid:04X}:{self.pid:04X}",
             f"interface    : {self.interface}",
             f"usage page   : 0x{self.usage_page:04X} / 0x{self.usage:02X}",
-            f"report 0x13  : {self.reports.get(0x13, {})}",
-            f"RGB channel  : {'OK (19-byte output)' if self.output_ok else 'NOT FOUND'}",
+            rep_line,
+            f"RGB channel  : {chan}",
         ]
         return "\n".join(lines)
 
@@ -454,16 +570,26 @@ def require_hid():
         raise RuntimeError("hidapi is not installed. Run: pip install hidapi")
 
 
-def has_receiver_present() -> bool:
-    """Fast read-only presence check for the 3554:FA09 2.4 GHz receiver."""
+def connected_signature() -> tuple[tuple[int, int, bytes], ...]:
+    """Lightweight read-only HID presence signature (both wired USB & 2.4 GHz)."""
     if hid is None:
-        return False
-    try:
-        return any(
-            d.get("usage_page", 0) >= 0xFF00 for d in hid.enumerate(VID, PID)
-        )
-    except Exception:
-        return False
+        return ()
+    sigs: list[tuple[int, int, bytes]] = []
+    for vid, pid, _ in SUPPORTED_DEVICES:
+        try:
+            for d in hid.enumerate(vid, pid):
+                if d.get("usage_page", 0) >= 0xFF00:
+                    p = d.get("path", b"")
+                    raw = p.encode("utf-8") if isinstance(p, str) else bytes(p)
+                    sigs.append((vid, pid, raw))
+        except Exception:
+            continue
+    return tuple(sorted(sigs))
+
+
+def has_receiver_present() -> bool:
+    """Fast read-only presence check for either USB Wired or 2.4 GHz dongle."""
+    return bool(connected_signature())
 
 
 @contextmanager
@@ -487,67 +613,78 @@ def _high_res_timer():
 
 
 def find_receivers() -> list[ReceiverInfo]:
-    """Read-only discovery. Opens each vendor collection to read its descriptor."""
+    """Read-only discovery for USB Wired (258A:010C) and 2.4 GHz dongle (3554:FA09)."""
     require_hid()
     found: list[ReceiverInfo] = []
-    for d in hid.enumerate(VID, PID):
-        if d.get("usage_page", 0) < 0xFF00:
-            continue
-        path = d["path"]
-        desc = b""
-        reports: dict[int, dict[str, int]] = {}
-        try:
-            dev = _new_hid_device()
-            dev.open_path(path)
-            try:
-                desc = bytes(dev.get_report_descriptor())
-            finally:
-                dev.close()
-            reports = _descriptor_reports(desc)
-        except Exception:
+    for vid, pid, transport in SUPPORTED_DEVICES:
+        for d in hid.enumerate(vid, pid):
+            usage_page = d.get("usage_page", 0)
+            if usage_page < 0xFF00:
+                continue
+            path = d["path"]
             desc = b""
-        out = reports.get(REPORT_ID, {}).get("output", 0)
-        found.append(ReceiverInfo(
-            path=path,
-            product=d.get("product_string") or "",
-            manufacturer=d.get("manufacturer_string") or "",
-            interface=d.get("interface_number", -1),
-            usage_page=d.get("usage_page", 0),
-            usage=d.get("usage", 0),
-            output_ok=(out == PAYLOAD_SIZE),
-            reports=reports,
-            descriptor_hex=desc.hex(),
-        ))
+            reports: dict[int, dict[str, int]] = {}
+            try:
+                dev = _new_hid_device()
+                dev.open_path(path)
+                try:
+                    desc = bytes(dev.get_report_descriptor())
+                finally:
+                    dev.close()
+                reports = _descriptor_reports(desc)
+            except Exception:
+                desc = b""
+            if transport == "wired_usb":
+                feat = reports.get(WIRED_REPORT_ID, {}).get("feature", 0)
+                channel_ok = (usage_page == WIRED_USAGE_PAGE and feat == WIRED_PAYLOAD_SIZE)
+            else:
+                out = reports.get(REPORT_ID, {}).get("output", 0)
+                channel_ok = (out == PAYLOAD_SIZE)
+            found.append(ReceiverInfo(
+                path=path,
+                product=d.get("product_string") or ("Hydra 10" if transport == "wired_usb" else ""),
+                manufacturer=d.get("manufacturer_string") or "",
+                interface=d.get("interface_number", -1),
+                usage_page=usage_page,
+                usage=d.get("usage", 0),
+                output_ok=channel_ok,
+                reports=reports,
+                descriptor_hex=desc.hex(),
+                vid=vid,
+                pid=pid,
+                transport=transport,
+            ))
     return found
 
 
 class HydraController:
-    """Owns the HID handle. Refuses to open without a verified 0x13 output."""
+    """Owns the HID handle. Supports verified 0x88 (2.4 GHz) or 0x08 (USB Wired)."""
 
     def __init__(self, info: ReceiverInfo | None = None, rate: str = "safe"):
         require_hid()
         self.info = info or self._pick()
         if not self.info.output_ok:
             raise RuntimeError(
-                "Receiver does not advertise a 19-byte output report 0x13 on "
-                "usage page 0xFF02. Refusing to open."
+                "Device does not advertise a verified RGB stream report "
+                "(2.4 GHz 0x13 output or USB Wired 0x06 feature). Refusing to open."
             )
-        self.chunks_per_sec, self.chunk_gap = RATE_PROFILES.get(
-            rate, RATE_PROFILES["safe"]
-        )
-        self.rate = rate if rate in RATE_PROFILES else "safe"
+        profiles = WIRED_RATE_PROFILES if self.info.is_wired else RATE_PROFILES
+        self.chunks_per_sec, self.chunk_gap = profiles.get(rate, profiles["safe"])
+        self.rate = rate if rate in profiles else "safe"
         self._dev = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._wired_buf = bytearray(WIRED_PACKET_SIZE)
         self.last_error: str | None = None
         self.frames_sent = 0
         self.chunks_sent = 0
 
     def set_rate(self, rate: str):
-        """Change chunk pacing live. Only timing changes; the command is 0x88."""
-        if rate in RATE_PROFILES:
-            self.chunks_per_sec, self.chunk_gap = RATE_PROFILES[rate]
+        """Change frame/chunk pacing live without altering protocol safety."""
+        profiles = WIRED_RATE_PROFILES if self.info.is_wired else RATE_PROFILES
+        if rate in profiles:
+            self.chunks_per_sec, self.chunk_gap = profiles[rate]
             self.rate = rate
 
     @staticmethod
@@ -555,9 +692,13 @@ class HydraController:
         candidates = [r for r in find_receivers() if r.output_ok]
         if not candidates:
             raise RuntimeError(
-                "No Hydra 10 receiver with output report 0x13 found. "
-                "Is the 2.4 GHz receiver plugged in and the board switched to 2.4 GHz?"
+                "No Hydra 10 device found (USB Wired 258A:010C or 2.4 GHz 3554:FA09). "
+                "Plug in the USB cable or 2.4 GHz receiver."
             )
+        # Prefer USB Wired mode when both wired cable and 2.4 GHz dongle are present
+        for cand in candidates:
+            if cand.is_wired:
+                return cand
         return candidates[0]
 
     # -- lifecycle ---------------------------------------------------------
@@ -601,7 +742,25 @@ class HydraController:
                 if elapsed < self.chunk_gap:
                     time.sleep(self.chunk_gap - elapsed)
 
-    def send_colors(self, colors: list[tuple[int, int, int]], max_chunks: int = MAX_CHUNKS):
+    def send_wired_frame(self, colors: list[tuple[int, int, int]], order: str = "RGB") -> int:
+        """Send one 520-byte transient 0x08 Feature report over USB Wired mode."""
+        if not self.info.is_wired:
+            raise RuntimeError("wired feature report called on a non-wired transport")
+        if not self._dev:
+            self.open()
+        pkt = build_wired_frame(colors, order=order, buf=self._wired_buf)
+        if len(pkt) != WIRED_PACKET_SIZE or pkt[0] != WIRED_REPORT_ID or pkt[1] != CMD_WIRED_STREAM:
+            raise RuntimeError("refusing to send a non-0x08 wired packet")
+        n = self._dev.send_feature_report(pkt)
+        if n != WIRED_PACKET_SIZE:
+            raise RuntimeError(f"short HID feature write: {n} bytes (expected {WIRED_PACKET_SIZE})")
+        self.chunks_sent += 1
+        return 1
+
+    def send_colors(self, colors: list[tuple[int, int, int]], max_chunks: int = MAX_CHUNKS,
+                    wired_order: str = "RGB"):
+        if self.info.is_wired:
+            return self.send_wired_frame(colors, order=wired_order)
         max_groups = max(1, (max_chunks * CHUNK - len(KEY_LEDS)) // 4)
         groups = group_leds(colors, max_groups, KEY_LEDS)
         payload = encode_groups(groups)
@@ -629,6 +788,32 @@ class HydraController:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout)
 
+    def _run_wired(self, state: LightingState, engine: EffectEngine, start: float):
+        last_key = None
+        last_send = 0.0
+        while not self._stop.is_set():
+            frame_start = time.perf_counter()
+            t_ms = (frame_start - start) * 1000.0
+            colors = engine.frame(state, t_ms)
+            static = state.effect in ("solid", "per_key", "off")
+            if static:
+                digest = hash((tuple(colors[led] for led in KEY_LEDS), state.wired_order))
+                if digest == last_key and (frame_start - last_send) < 0.8:
+                    time.sleep(0.015)
+                    continue
+                last_key = digest
+            else:
+                last_key = None
+
+            self.send_wired_frame(colors, order=state.wired_order)
+            self.frames_sent += 1
+            last_send = frame_start
+
+            _, frame_budget = WIRED_RATE_PROFILES.get(self.rate, WIRED_RATE_PROFILES["safe"])
+            elapsed = time.perf_counter() - frame_start
+            if frame_budget > elapsed:
+                time.sleep(frame_budget - elapsed)
+
     def _run(self, state: LightingState, engine: EffectEngine, on_error):
         start = time.perf_counter()
         last_hash = None
@@ -637,6 +822,10 @@ class HydraController:
         max_groups = max(1, (MAX_CHUNKS * CHUNK - len(KEY_LEDS)) // 4)
         try:
             with _high_res_timer():
+                if self.info.is_wired:
+                    self._run_wired(state, engine, start)
+                    return
+
                 while not self._stop.is_set():
                     frame_start = time.perf_counter()
                     t_ms = (frame_start - start) * 1000.0
@@ -678,7 +867,8 @@ class HydraController:
 # CLI
 # --------------------------------------------------------------------------
 def cmd_info():
-    print(f"VID:PID {VID:04X}:{PID:04X}")
+    print(f"Supported targets: USB Wired {WIRED_VID:04X}:{WIRED_PID:04X} (0x08) | "
+          f"2.4 GHz {VID:04X}:{PID:04X} (0x88)")
     infos = find_receivers()
     if not infos:
         print("No matching HID collections found.")
@@ -687,7 +877,7 @@ def cmd_info():
         print(f"\n[{i}] {info.summary()}")
         print(f"    descriptor: {info.descriptor_hex}")
     ok = [i for i in infos if i.output_ok]
-    print(f"\n{len(ok)} collection(s) with a verified 19-byte output report 0x13.")
+    print(f"\n{len(ok)} collection(s) with a verified RGB stream report.")
     print("Read-only discovery. No report was sent.")
     return 0 if ok else 2
 
@@ -701,7 +891,9 @@ def main(argv=None):
                     choices=["solid", "breathing", "spectrum", "rainbow", "rainbow_wave", "pulse"],
                     help="effect to stream for --seconds (default solid)")
     ap.add_argument("--rate", default="safe", choices=sorted(RATE_PROFILES),
-                    help="chunk pacing profile (default safe)")
+                    help="pacing profile (2.4 GHz: 60/64 chunks/s; USB wired: 30/60 FPS)")
+    ap.add_argument("--order", default="RGB", choices=WIRED_CHANNEL_ORDERS,
+                    help="channel order for USB Wired mode (default RGB)")
     ap.add_argument("--seconds", type=float, default=3.0, help="duration for --solid (default 3)")
     ap.add_argument("--allow-write", action="store_true", help="required to transmit anything")
     args = ap.parse_args(argv)
@@ -716,10 +908,12 @@ def main(argv=None):
     color_hex = (args.solid or "22d3ee").lstrip("#")
     color = hex_to_rgb(color_hex)
     chunks = build_solid_chunks(color)
-    print(f"solid #{color_hex} -> {len(chunks)} chunk(s), {len(chunks) * 20} bytes on wire")
-    print(f"effect={args.effect} rate={args.rate} "
-          f"({RATE_PROFILES[args.rate][0]} chunks/s)")
+    full_colors = [color if i in KEY_LED_SET else (0, 0, 0) for i in range(96)]
+    wired_pkt = build_wired_frame(full_colors, order=args.order)
+    print(f"2.4 GHz solid #{color_hex} -> {len(chunks)} chunk(s), {len(chunks) * 20} bytes on wire")
     print(describe_chunks(chunks))
+    print(f"USB Wired solid #{color_hex} ({args.order}) -> {len(wired_pkt)}B Feature report 0x06 (cmd 0x08)")
+    print("wired header+first3:", bytes(wired_pkt[:20]).hex(" "))
 
     if args.dry_run:
         print("dry run: nothing sent")
@@ -731,14 +925,16 @@ def main(argv=None):
     info = HydraController._pick()
     print(info.summary())
     ctrl = HydraController(info, rate=args.rate)
-    state = LightingState(effect=args.effect, color="#" + color_hex, brightness=100)
+    state = LightingState(
+        effect=args.effect, color="#" + color_hex, brightness=100, wired_order=args.order
+    )
     ctrl.start(state)
     try:
         time.sleep(max(0.2, args.seconds))
     finally:
         ctrl.stop()
         ctrl.close()
-    print(f"frames={ctrl.frames_sent} chunks={ctrl.chunks_sent}")
+    print(f"frames={ctrl.frames_sent} packets_or_chunks={ctrl.chunks_sent}")
     if ctrl.last_error:
         print(f"stream error: {ctrl.last_error}", file=sys.stderr)
         return 4

@@ -48,6 +48,7 @@ class SettingsPage(QWidget):
     startRequested = Signal()
     stopRequested = Signal()
     rateChanged = Signal(str)
+    wiredOrderChanged = Signal(str)
 
     def __init__(self, state: core.LightingState, lighting, parent=None):
         super().__init__(parent)
@@ -133,15 +134,15 @@ class SettingsPage(QWidget):
         grid.setHorizontalSpacing(18)
         grid.setVerticalSpacing(6)
         self.conn_device = self._grid_value(grid, 0, "Device", "—")
-        self.conn_receiver = self._grid_value(grid, 1, "Receiver", "3554:FA09")
-        self.conn_report = self._grid_value(grid, 2, "RGB channel", "report 0x13 · 19 bytes")
+        self.conn_receiver = self._grid_value(grid, 1, "Mode / VID:PID", "Wired 258A:010C / 2.4G 3554:FA09")
+        self.conn_report = self._grid_value(grid, 2, "RGB channel", "checking…")
         inner.addLayout(grid)
 
         rate_row = QHBoxLayout()
         rate_row.addWidget(QLabel("Streaming rate"))
         self.rate_combo = QComboBox()
-        self.rate_combo.addItem("Safe — 60 chunks/s", "safe")
-        self.rate_combo.addItem("Fast — 64 chunks/s (measured ceiling)", "fast")
+        self.rate_combo.addItem("Safe — 30 FPS wired / 60 chunks/s 2.4 GHz", "safe")
+        self.rate_combo.addItem("Fast — 60 FPS wired / 64 chunks/s 2.4 GHz", "fast")
         self.rate_combo.currentIndexChanged.connect(
             lambda _i: self.rateChanged.emit(str(self.rate_combo.currentData()))
         )
@@ -149,14 +150,25 @@ class SettingsPage(QWidget):
         rate_row.addStretch(1)
         inner.addLayout(rate_row)
 
-        rate_hint = QLabel(
-            "The 2.4 GHz receiver is the bottleneck: a full-board frame is 6–7 "
-            "chunks, so ~9–11 FPS is the hardware ceiling. Higher rates drop "
-            "chunks. The on-screen preview is independent and runs at 30 FPS."
+        order_row = QHBoxLayout()
+        order_row.addWidget(QLabel("Wired colour order"))
+        self.wired_order = QComboBox()
+        self.wired_order.addItem("RGB (standard)", "RGB")
+        self.wired_order.addItem("GRB (alternate controller variant)", "GRB")
+        self.wired_order.currentIndexChanged.connect(
+            lambda _i: self.wiredOrderChanged.emit(str(self.wired_order.currentData()))
         )
-        rate_hint.setObjectName("Faint")
-        rate_hint.setWordWrap(True)
-        inner.addWidget(rate_hint)
+        order_row.addWidget(self.wired_order)
+        order_row.addStretch(1)
+        inner.addLayout(order_row)
+
+        self.rate_hint = QLabel(
+            "USB Wired (258A:010C) streams full-board frames at 30 or 60 FPS. "
+            "2.4 GHz dongle (3554:FA09) streams 6–7 chunks/frame up to ~64 chunks/s (~9–11 FPS)."
+        )
+        self.rate_hint.setObjectName("Faint")
+        self.rate_hint.setWordWrap(True)
+        inner.addWidget(self.rate_hint)
 
         row = QHBoxLayout()
         self.reconnect_btn = QPushButton("Reconnect")
@@ -187,9 +199,9 @@ class SettingsPage(QWidget):
         dlay.addLayout(dgrid)
 
         note = QLabel(
-            "Full-board animation is limited to roughly 8–10 FPS over 2.4 GHz. "
-            "Static colours look best. If the receiver disappears, unplug it, "
-            "wait 5 seconds, replug, then press Reconnect."
+            "USB Wired streams at 30–60 FPS; 2.4 GHz full-board animation is "
+            "limited to ~8–10 FPS. Switching between wired USB and the 2.4 GHz "
+            "dongle auto-reconnects seamlessly."
         )
         note.setObjectName("Muted")
         note.setWordWrap(True)
@@ -396,24 +408,23 @@ class SettingsPage(QWidget):
 
         card, inner = _card("Safety model")
         inner.addWidget(self._muted(
-            "This app sends one command family only: 0x88 live lighting on HID "
-            "output report 0x13 (usage page 0xFF02). The non-volatile config "
-            "command 0x04 is not implemented. No firmware, EEPROM, driver or "
-            "persistent keyboard setting is touched."
+            "This app sends transient live lighting commands only: 0x08 on HID "
+            "feature report 0x06 (520 bytes, usage page 0xFF00) for USB Wired "
+            "mode, or 0x88 on HID output report 0x13 (usage page 0xFF02) for "
+            "the 2.4 GHz dongle. Non-volatile config command 0x04 is never sent."
         ))
         inner.addWidget(self._muted(
             "Stop streaming and the keyboard's own firmware lighting resumes "
             "within about a second. If typing ever misbehaves: stop, unplug the "
-            "receiver, wait 5 seconds, replug, and test the Fn lighting keys."
+            "cable or dongle, wait 5 seconds, replug, and test the Fn keys."
         ))
         lay.addWidget(card)
 
         card2, inner2 = _card("Hardware limits")
         inner2.addWidget(self._muted(
-            "2.4 GHz full-board animation: roughly 8–10 FPS. No hardware "
-            "brightness or effect persistence. Screen and music modes are "
-            "host-side and may look steppy. Wired 258A:010C and Bluetooth are "
-            "not supported by this receiver."
+            "USB Wired (258A:010C): up to 60 FPS full-board Screen & Music sync. "
+            "2.4 GHz dongle (3554:FA09): roughly 8–10 FPS full-board due to RF "
+            "chunk ceiling (~64 chunks/s). Bluetooth mode is not supported."
         ))
         lay.addWidget(card2)
 
@@ -431,7 +442,7 @@ class SettingsPage(QWidget):
         inner3.addWidget(self._muted(
             f"Hydra 10 RGB {VERSION}\n"
             "GUI: PySide6 / Qt 6 · Backend: rgb_controller.py\n"
-            "Device: Portronics Hydra 10 · Compx 3554:FA09 receiver"
+            "Devices: Portronics Hydra 10 (USB Wired 258A:010C & 2.4 GHz 3554:FA09)"
         ))
         lay.addWidget(card3)
         lay.addStretch(1)
@@ -457,18 +468,28 @@ class SettingsPage(QWidget):
     # ------------------------------------------------------------------
     def set_device(self, info, ok: bool, error: str | None):
         if ok and info is not None:
-            self.conn_status.setText("Connected · read-only discovery complete")
-            self.conn_device.setText(f"{info.product}  ({info.manufacturer})")
+            product = info.product or "Hydra 10"
+            mfr = f" ({info.manufacturer})" if info.manufacturer else ""
+            self.conn_device.setText(f"{product}{mfr}")
             self.conn_receiver.setText(
-                f"{core.VID:04X}:{core.PID:04X} · usage page 0x{info.usage_page:04X}"
+                f"{info.mode_label} · {info.vid:04X}:{info.pid:04X} · usage page 0x{info.usage_page:04X}"
             )
-            self.conn_report.setText(
-                "report 0x13 · 19-byte output verified"
-                if info.output_ok else "report 0x13 not found"
-            )
+            if info.is_wired:
+                self.conn_status.setText("Connected · USB Wired mode (30–60 FPS ready)")
+                self.conn_report.setText(
+                    "report 0x06 · 519-byte feature (cmd 0x08) verified"
+                    if info.output_ok else "report 0x06 not found"
+                )
+            else:
+                self.conn_status.setText("Connected · 2.4 GHz receiver (read-only discovery complete)")
+                self.conn_report.setText(
+                    "report 0x13 · 19-byte output (cmd 0x88) verified"
+                    if info.output_ok else "report 0x13 not found"
+                )
         else:
-            self.conn_status.setText("Receiver not found · replug the dongle and press Reconnect")
+            self.conn_status.setText("Device not found · plug in USB cable or 2.4 GHz dongle and press Reconnect")
             self.conn_device.setText("—")
+            self.conn_receiver.setText("—")
             self.conn_report.setText("not available")
             if error:
                 self.conn_status.setToolTip(error)
