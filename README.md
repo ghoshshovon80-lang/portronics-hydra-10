@@ -75,7 +75,8 @@ with Pillow fallback).
 2. Connect the Hydra 10 keyboard in **USB Wired mode** or plug in your **2.4 GHz USB receiver**.
 3. Double-click `PortronicsHydra10.exe` — no Python installation is required.
    - **Single-Instance & System Tray:** Launching the app when it is already open focuses the existing window instead of creating duplicates. Minimizing or closing (`✕`) sends the app to the **Windows System Tray** so lighting, auto-reconnect, and host-side key bindings stay active; click the tray icon to reopen, or right-click $\rightarrow$ **Exit** to quit completely.
-   - **Seamless Wired ↔ 2.4 GHz Auto-Switch:** Automatically detects `258A:010C` (USB Wired) and `3554:FA09` (2.4 GHz Dongle) hot-plug transitions without restarting the app, and resumes active lighting automatically.
+   - **Seamless Wired ↔ 2.4 GHz Auto-Switch:** Automatically detects `258A:010C` (USB Wired) and `3554:FA09` (2.4 GHz Dongle) hot-plug transitions without restarting the app, recovers automatically from transient USB `HidD_SetFeature (0x0000001F)` hiccups, and resumes active lighting seamlessly.
+   - **Software-Only Disconnect Shortcut (`Fn + Esc`):** Press **`Fn + Esc`** (or `Ctrl + Alt + Esc`) in either USB Wired or 2.4 GHz mode to cleanly release only the software RGB interface and return lighting to onboard hardware modes without interrupting typing. Click **Reconnect RGB** (in the banner or system tray) to resume software control anytime.
    - *(Note: If Windows Defender / SmartScreen warns about an unsigned app, click **More info $\rightarrow$ Run anyway**. On PCs with **Smart App Control** enabled, run from Python source using `launchers/Launch Hydra 10 RGB.cmd` instead.)*
 
 ### Double-click launcher (from source)
@@ -209,7 +210,7 @@ Animated effects and pacing can be tested without the GUI:
 python -m backend.rgb_controller --allow-write --effect rainbow --rate fast --seconds 10
 ```
 
-`--rate` is `safe` (30 FPS USB wired / 60 chunks/s 2.4 GHz) or `fast` (60 FPS USB wired / 64 chunks/s 2.4 GHz). Pass `--order RGB` or `--order GRB` if needed for USB Wired colour channel ordering. Only transient live-lighting packets (`0x08` / `0x88`) are transmitted.
+`--rate` is `safe` (30 FPS USB wired / 60 chunks/s 2.4 GHz) or `fast` (45 FPS USB wired with clean USB control margin / 64 chunks/s 2.4 GHz). Pass `--order RGB` or `--order GRB` if needed for USB Wired colour channel ordering. Only transient live-lighting packets (`0x08` / `0x88`) are transmitted.
 
 ---
 
@@ -235,11 +236,14 @@ python -m backend.rgb_controller --allow-write --effect rainbow --rate fast --se
 - **No hardware effect selection.** Firmware effects are chosen by a config
   write (`0x04`), which is forbidden here. All effects are host-streamed.
 - **USB Wired vs 2.4 GHz throughput.** USB Wired (`258A:010C`) streams single
-  520-byte Feature reports at **30 FPS (`safe`) / 60 FPS (`fast`)**, enabling
-  fluid animations, low-overhead Win32 GDI Screen Sync, and ~11.6 ms hop
-  Music Sync. Over the **2.4 GHz dongle (`3554:FA09`)**, full-board frames
-  must be chunked over RF (6–7 chunks/frame, ~64 chunks/s ceiling), limiting
-  animations to **~8–10 FPS**.
+  520-byte Feature reports at **30 FPS (`safe`) / 45 FPS (`fast`)** with automatic
+  `HidD_SetFeature` retry/reopen recovery, enabling fluid animations, Win32 GDI
+  Screen Sync, and ~11.6 ms hop Music Sync with a continuous ambient glow floor.
+  Over the **2.4 GHz dongle (`3554:FA09`)**, full-board frames must be chunked
+  over RF (6–7 chunks/frame, ~64 chunks/s ceiling), limiting animations to **~8–10 FPS**.
+- **Software-only disconnect shortcut (`Fn + Esc`).** Configured in Settings →
+  Keyboard & connection (`Fn + Esc` single press, `Fn + Esc` double-tap,
+  `Ctrl + Alt + Esc`, or Disabled). Typing stays 100% active at all times.
 - **Wired colour order setting.** Settings → Keyboard & connection provides a
   live **Wired colour order** (`RGB` default / `GRB` alternate) toggle for
   USB Wired mode.

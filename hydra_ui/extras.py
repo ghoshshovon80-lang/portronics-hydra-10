@@ -106,6 +106,7 @@ class _Win32ScreenGrabber:
         self._old_bmp = self._gdi32.SelectObject(self._hdc_mem, self._hbmp)
         # HALFTONE = 4 gives smooth area-averaged colour sampling instead of nearest-pixel aliasing
         self._gdi32.SetStretchBltMode(self._hdc_mem, 4)
+        self._raw = self._buf_type.from_address(self._bits_ptr.value)
 
     def grab_into(self, offsets: list[int]) -> list[tuple[int, int, int]]:
         w = self._user32.GetSystemMetrics(0) or 1920
@@ -117,7 +118,7 @@ class _Win32ScreenGrabber:
         )
         if not ok:
             raise RuntimeError("StretchBlt failed")
-        raw = self._buf_type.from_address(self._bits_ptr.value)
+        raw = self._raw
         return [(raw[off + 2], raw[off + 1], raw[off]) for off in offsets]
 
     def close(self) -> None:
@@ -277,48 +278,56 @@ class AudioReactive:
             treble_peak = 7.0
             bass_avg = 0.0
 
-            with mic.recorder(samplerate=self.SAMPLE_RATE, channels=2) as rec:
-                while not self._stop.is_set():
-                    data = rec.record(numframes=self.BLOCK_FRAMES)
-                    mono = data.mean(axis=1).astype(np.float32, copy=False)
-                    hop = len(mono)
-                    if hop >= self.FFT_FRAMES:
-                        ring[:] = mono[-self.FFT_FRAMES:]
-                    else:
-                        ring[:-hop] = ring[hop:]
-                        ring[-hop:] = mono
+            while not self._stop.is_set():
+                try:
+                    cur_spk = sc.default_speaker()
+                    cur_mic = sc.get_microphone(id=str(cur_spk.name), include_loopback=True)
+                    self.device_name = str(cur_spk.name)
+                    with cur_mic.recorder(samplerate=self.SAMPLE_RATE, channels=2) as rec:
+                        while not self._stop.is_set():
+                            data = rec.record(numframes=self.BLOCK_FRAMES)
+                            mono = data.mean(axis=1).astype(np.float32, copy=False)
+                            hop = len(mono)
+                            if hop >= self.FFT_FRAMES:
+                                ring[:] = mono[-self.FFT_FRAMES:]
+                            else:
+                                ring[:-hop] = ring[hop:]
+                                ring[-hop:] = mono
 
-                    rms = float(np.sqrt(np.mean(mono * mono)))
-                    rms_peak = max(0.06, rms_peak * 0.994, rms)
-                    spec = np.abs(np.fft.rfft(ring * window))
+                            rms = float(np.sqrt(np.mean(mono * mono)))
+                            rms_peak = max(0.06, rms_peak * 0.994, rms)
+                            spec = np.abs(np.fft.rfft(ring * window))
 
-                    raw_b = _band_rms(spec, bass_idx)
-                    raw_m = _band_rms(spec, mid_idx)
-                    raw_t = _band_rms(spec, treble_idx)
+                            raw_b = _band_rms(spec, bass_idx)
+                            raw_m = _band_rms(spec, mid_idx)
+                            raw_t = _band_rms(spec, treble_idx)
 
-                    bass_peak = max(14.0, bass_peak * 0.994, raw_b)
-                    mid_peak = max(9.0, mid_peak * 0.994, raw_m)
-                    treble_peak = max(5.5, treble_peak * 0.994, raw_t)
+                            bass_peak = max(14.0, bass_peak * 0.994, raw_b)
+                            mid_peak = max(9.0, mid_peak * 0.994, raw_m)
+                            treble_peak = max(5.5, treble_peak * 0.994, raw_t)
 
-                    nb = min(1.0, raw_b / bass_peak)
-                    nm = min(1.0, raw_m / mid_peak)
-                    nt = min(1.0, raw_t / treble_peak)
+                            nb = min(1.0, raw_b / bass_peak)
+                            nm = min(1.0, raw_m / mid_peak)
+                            nt = min(1.0, raw_t / treble_peak)
 
-                    # Beat transient emphasis on kick/bass spikes over trailing baseline
-                    bass_avg = bass_avg * 0.90 + nb * 0.10
-                    beat_boost = max(0.0, (nb - bass_avg) * 1.6)
-                    nb = min(1.0, nb + beat_boost * 0.45)
-                    nlvl = min(1.0, max(rms / rms_peak, nb * 0.85))
+                            # Beat transient emphasis on kick/bass spikes over trailing baseline
+                            bass_avg = bass_avg * 0.90 + nb * 0.10
+                            beat_boost = max(0.0, (nb - bass_avg) * 1.6)
+                            nb = min(1.0, nb + beat_boost * 0.45)
+                            nlvl = min(1.0, max(rms / rms_peak, nb * 0.85))
 
-                    lvl = self._smooth(lvl, nlvl)
-                    bass = self._smooth(bass, nb)
-                    mid = self._smooth(mid, nm)
-                    treble = self._smooth(treble, nt)
+                            lvl = self._smooth(lvl, nlvl)
+                            bass = self._smooth(bass, nb)
+                            mid = self._smooth(mid, nm)
+                            treble = self._smooth(treble, nt)
 
-                    self.state.level = lvl
-                    self.state.bass = bass
-                    self.state.mid = mid
-                    self.state.treble = treble
+                            self.state.level = lvl
+                            self.state.bass = bass
+                            self.state.mid = mid
+                            self.state.treble = treble
+                except Exception:
+                    if not self._stop.is_set():
+                        self._stop.wait(0.25)
 
         self._thread = threading.Thread(target=run, daemon=True, name="hydra-audio")
         self._thread.start()

@@ -122,15 +122,17 @@ WIRED_CHANNEL_ORDERS = ("RGB", "GRB")
 
 # Pacing profiles.
 # - 2.4 GHz dongle is chunk-rate limited (~64 chunks/s -> ~8.6-10.7 FPS).
-# - USB Wired streams single 520-byte feature frames (30 or 60 FPS).
+# - USB Wired streams single 520-byte feature frames (30 or 45 FPS, leaving a
+#   USB control-transfer settle margin so HidD_SetFeature stays rock-solid).
 RATE_PROFILES: dict[str, tuple[int, float]] = {
     "safe": (60, 0.013),   # default; ~8.6 FPS full board, ~10 FPS solid
     "fast": (64, 0.012),   # measured ceiling; ~9.1 FPS full board
 }
 WIRED_RATE_PROFILES: dict[str, tuple[int, float]] = {
     "safe": (30, 1.0 / 30.0),   # smooth 30 FPS USB wired streaming
-    "fast": (60, 1.0 / 60.0),   # 60 FPS max responsiveness for Screen/Music sync
+    "fast": (45, 1.0 / 45.0),   # 45 FPS wired ceiling with clean USB control margin
 }
+_MIN_WIRED_IDLE_S = 0.004       # settle gap between HidD_SetFeature calls
 
 # --------------------------------------------------------------------------
 # 68-key layout. led = hardware matrix index (column-major, 6-stride).
@@ -423,11 +425,13 @@ class EffectEngine:
 
         if effect == "music":
             level = max(0.0, min(1.0, state.level))
-            # low frequencies -> red, mids -> green, highs -> blue, scaled by level
-            dim = bk * (0.15 + 0.85 * level)
-            mr = int(min(255, state.bass * 255 * 1.2) * dim)
-            mg = int(min(255, state.mid * 255 * 1.2) * dim)
-            mb = int(min(255, state.treble * 255 * 1.2) * dim)
+            # Keep an ambient glow floor during silent pauses so lighting never shuts off black.
+            fr, fg, fb = base
+            ambient = bk * 0.14
+            dim = bk * (0.22 + 0.78 * level)
+            mr = max(int(round(fr * ambient)), int(min(255, state.bass * 255 * 1.25) * dim))
+            mg = max(int(round(fg * ambient)), int(min(255, state.mid * 255 * 1.25) * dim))
+            mb = max(int(round(fb * ambient)), int(min(255, state.treble * 255 * 1.25) * dim))
             return [(mr, mg, mb)] * 96
 
         if effect == "per_key":
@@ -594,17 +598,29 @@ def has_receiver_present() -> bool:
 
 @contextmanager
 def _high_res_timer():
-    """Request 1 ms Windows multimedia timer resolution during active streaming."""
+    """Request 1 ms Windows timer resolution and prevent system/USB sleep while streaming."""
     winmm = None
+    kernel32 = None
     if sys.platform == "win32":
         try:
             winmm = ctypes.windll.winmm
             winmm.timeBeginPeriod(1)
         except Exception:
             winmm = None
+        try:
+            kernel32 = ctypes.windll.kernel32
+            # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001)
+            kernel32.SetThreadExecutionState(0x80000001)
+        except Exception:
+            kernel32 = None
     try:
         yield
     finally:
+        if kernel32 is not None:
+            try:
+                kernel32.SetThreadExecutionState(0x80000000)
+            except Exception:
+                pass
         if winmm is not None:
             try:
                 winmm.timeEndPeriod(1)
@@ -679,6 +695,7 @@ class HydraController:
         self.last_error: str | None = None
         self.frames_sent = 0
         self.chunks_sent = 0
+        self.recoveries = 0
 
     def set_rate(self, rate: str):
         """Change frame/chunk pacing live without altering protocol safety."""
@@ -703,10 +720,39 @@ class HydraController:
 
     # -- lifecycle ---------------------------------------------------------
     def open(self):
-        if self._dev is None:
-            dev = _new_hid_device()
-            dev.open_path(self.info.path)
-            self._dev = dev
+        with self._lock:
+            if self._dev is None:
+                dev = _new_hid_device()
+                dev.open_path(self.info.path)
+                self._dev = dev
+
+    def _reopen(self):
+        """Recover from transient Windows HID errors (e.g. HidD_SetFeature 0x0000001F)."""
+        with self._lock:
+            if self._dev is not None:
+                try:
+                    self._dev.close()
+                except Exception:
+                    pass
+                self._dev = None
+            time.sleep(0.04)
+            try:
+                dev = _new_hid_device()
+                dev.open_path(self.info.path)
+                self._dev = dev
+                return
+            except Exception:
+                pass
+            for cand in find_receivers():
+                if cand.output_ok and cand.transport == self.info.transport:
+                    dev = _new_hid_device()
+                    dev.open_path(cand.path)
+                    self.info = cand
+                    self._dev = dev
+                    return
+            raise RuntimeError(
+                f"Hydra 10 ({self.info.mode_label}) HID interface could not be reopened"
+            )
 
     def close(self):
         self.stop()
@@ -726,16 +772,38 @@ class HydraController:
 
     # -- raw frame send ----------------------------------------------------
     def send_chunks(self, chunks: list[bytes]):
-        """Send pre-built 0x88 chunks. Validates every byte of the command."""
+        """Send pre-built 0x88 chunks with validation and transient write recovery."""
         if not self._dev:
             self.open()
-        for i, chunk in enumerate(chunks):
+        for chunk in chunks:
             if len(chunk) != PAYLOAD_SIZE or chunk[0] != CMD_LIGHTING:
                 raise RuntimeError("refusing to send a non-0x88 packet")
+        for i, chunk in enumerate(chunks):
+            if self._stop.is_set():
+                return
             t0 = time.perf_counter()
-            n = self._dev.write(bytes([REPORT_ID]) + chunk)
-            if n != PAYLOAD_SIZE + 1:
-                raise RuntimeError(f"short HID write: {n} bytes")
+            frame = bytes([REPORT_ID]) + chunk
+            last_exc: Exception | None = None
+            for attempt in range(4):
+                try:
+                    with self._lock:
+                        dev = self._dev
+                        if dev is None:
+                            raise RuntimeError("HID handle closed")
+                        n = dev.write(frame)
+                    if n != PAYLOAD_SIZE + 1:
+                        raise RuntimeError(f"short HID write: {n} bytes")
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if self._stop.is_set():
+                        return
+                    self.recoveries += 1
+                    time.sleep(0.03 * (attempt + 1))
+                    self._reopen()
+            if last_exc is not None:
+                raise last_exc
             self.chunks_sent += 1
             if i < len(chunks) - 1:
                 elapsed = time.perf_counter() - t0
@@ -743,7 +811,7 @@ class HydraController:
                     time.sleep(self.chunk_gap - elapsed)
 
     def send_wired_frame(self, colors: list[tuple[int, int, int]], order: str = "RGB") -> int:
-        """Send one 520-byte transient 0x08 Feature report over USB Wired mode."""
+        """Send one 520-byte transient 0x08 Feature report with auto-recovery on 0x1F."""
         if not self.info.is_wired:
             raise RuntimeError("wired feature report called on a non-wired transport")
         if not self._dev:
@@ -751,9 +819,32 @@ class HydraController:
         pkt = build_wired_frame(colors, order=order, buf=self._wired_buf)
         if len(pkt) != WIRED_PACKET_SIZE or pkt[0] != WIRED_REPORT_ID or pkt[1] != CMD_WIRED_STREAM:
             raise RuntimeError("refusing to send a non-0x08 wired packet")
-        n = self._dev.send_feature_report(pkt)
-        if n != WIRED_PACKET_SIZE:
-            raise RuntimeError(f"short HID feature write: {n} bytes (expected {WIRED_PACKET_SIZE})")
+        raw_pkt = bytes(pkt)
+        last_exc: Exception | None = None
+        for attempt in range(5):
+            if self._stop.is_set():
+                return 0
+            try:
+                with self._lock:
+                    dev = self._dev
+                    if dev is None:
+                        raise RuntimeError("HID handle closed")
+                    n = dev.send_feature_report(raw_pkt)
+                if n != WIRED_PACKET_SIZE:
+                    raise RuntimeError(
+                        f"short HID feature write: {n} bytes (expected {WIRED_PACKET_SIZE})"
+                    )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if self._stop.is_set():
+                    return 0
+                self.recoveries += 1
+                time.sleep(0.04 * (attempt + 1))
+                self._reopen()
+        if last_exc is not None:
+            raise last_exc
         self.chunks_sent += 1
         return 1
 
@@ -798,7 +889,8 @@ class HydraController:
             static = state.effect in ("solid", "per_key", "off")
             if static:
                 digest = hash((tuple(colors[led] for led in KEY_LEDS), state.wired_order))
-                if digest == last_key and (frame_start - last_send) < 0.8:
+                # Active keep-alive every 0.25 s prevents wired controller timeout
+                if digest == last_key and (frame_start - last_send) < 0.25:
                     time.sleep(0.015)
                     continue
                 last_key = digest
@@ -807,12 +899,12 @@ class HydraController:
 
             self.send_wired_frame(colors, order=state.wired_order)
             self.frames_sent += 1
-            last_send = frame_start
+            last_send = time.perf_counter()
 
             _, frame_budget = WIRED_RATE_PROFILES.get(self.rate, WIRED_RATE_PROFILES["safe"])
-            elapsed = time.perf_counter() - frame_start
-            if frame_budget > elapsed:
-                time.sleep(frame_budget - elapsed)
+            elapsed = last_send - frame_start
+            sleep_for = max(_MIN_WIRED_IDLE_S, frame_budget - elapsed)
+            time.sleep(sleep_for)
 
     def _run(self, state: LightingState, engine: EffectEngine, on_error):
         start = time.perf_counter()
@@ -843,8 +935,8 @@ class HydraController:
                     digest = hash(b"".join(chunks))
                     static = state.effect in ("solid", "per_key", "off")
 
-                    # Static colours are refreshed at 1 Hz, not at the animation rate.
-                    if static and digest == last_hash and (frame_start - last_send) < 1.0:
+                    # Static colours are refreshed every 0.5 s to maintain active overlay.
+                    if static and digest == last_hash and (frame_start - last_send) < 0.5:
                         time.sleep(0.015)
                         continue
 
@@ -891,7 +983,7 @@ def main(argv=None):
                     choices=["solid", "breathing", "spectrum", "rainbow", "rainbow_wave", "pulse"],
                     help="effect to stream for --seconds (default solid)")
     ap.add_argument("--rate", default="safe", choices=sorted(RATE_PROFILES),
-                    help="pacing profile (2.4 GHz: 60/64 chunks/s; USB wired: 30/60 FPS)")
+                    help="pacing profile (2.4 GHz: 60/64 chunks/s; USB wired: 30/45 FPS)")
     ap.add_argument("--order", default="RGB", choices=WIRED_CHANNEL_ORDERS,
                     help="channel order for USB Wired mode (default RGB)")
     ap.add_argument("--seconds", type=float, default=3.0, help="duration for --solid (default 3)")

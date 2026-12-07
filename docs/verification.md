@@ -332,10 +332,15 @@ Environment: Windows 11, Python 3.15.2, `hid` (`1.0.9`) + 64-bit `hidapi.dll`
     - `--allow-write --effect rainbow_wave --rate fast --seconds 1.0`: `frames=59 packets_or_chunks=59` (**59 FPS measured**), clean stop.
   - Strictly transient `0x08` (wired) and `0x88` (2.4 GHz) only; non-volatile config `0x04` remains unimplemented and forbidden.
 - **Sync & rendering optimizations (`2026-12-07`):**
-  - Enabled 1 ms Windows multimedia timer resolution (`winmm.timeBeginPeriod(1)`).
-  - Added Win32 GDI `StretchBlt` into reusable `36×10` DIBSection (`_Win32ScreenGrabber`, `gdi_active=True`, 68 key samples) with Pillow fallback.
-  - Upgraded `AudioReactive` to 512-sample (~11.6 ms) blocks feeding a 1024-sample sliding Hann ring buffer with adaptive decaying peak gain and beat transient boost.
+  - Enabled 1 ms Windows multimedia timer resolution (`winmm.timeBeginPeriod(1)`) and `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` during streaming so host/USB sleep never interrupts Screen or Music sync.
+  - Added Win32 GDI `StretchBlt` into reusable `36×10` DIBSection (`_Win32ScreenGrabber`, `gdi_active=True`, 68 key samples, ~15.95 ms/grab warm) with Pillow fallback.
+  - Upgraded `AudioReactive` to 512-sample (~11.6 ms) blocks feeding a 1024-sample sliding Hann ring buffer with adaptive decaying peak gain, beat transient boost, resilient WASAPI loopback reconnect, and a continuous 14% ambient glow floor during silent pauses (`(5, 30, 33)` at brightness 100%).
   - Benchmarked `EffectEngine` (`rainbow_wave`): 60 frames in 3.17 ms (`0.053 ms/frame`).
+- **USB Wired stability (`0x0000001F` recovery) & `Fn + Esc` disconnect (`2026-12-07`):**
+  - Tuned wired `fast` profile to 45 FPS with a 4 ms post-write USB control settle gap and automatic handle reopen/recovery (`_reopen()`):
+    - Simulated two consecutive `HidD_SetFeature (0x0000001F)` errors in `HydraController.send_wired_frame`: recovered cleanly (`recoveries=2, calls=3`).
+    - Live hardware 2-second 45 FPS wired `rainbow_wave` stream: `frames=89 packets_or_chunks=89`, zero errors, clean stop.
+  - Added passive read-only `WH_KEYBOARD_LL` hotkey listener (`hydra_ui/hotkeys.py`) matching `Fn + Esc` (`VK_OEM_3`), hardware `Fn + Esc`, and `Ctrl + Alt + Esc` identically across Wired & 2.4 GHz without blocking typing, verified in unit & offscreen `MainWindow` integration tests.
 
 
 

@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from backend import rgb_controller as core
 from hydra_ui import dialogs
 from hydra_ui.extras import ScreenSampler
+from hydra_ui.hotkeys import SoftwareDisconnectWatcher
 from hydra_ui.pages.lighting import LightingPage
 from hydra_ui.pages.settings import SettingsPage
 from hydra_ui.pages.keybindings import KeyBindingsPage
@@ -111,13 +112,20 @@ class MainWindow(QMainWindow):
         self._fps: float | None = None
         self._last_signature: tuple = ()
         self._resume_after_switch = False
+        self._software_disconnected = False
+        self._session_confirmed = False
         self._quitting = False
         self._tray_notified = False
         self._tray: QSystemTrayIcon | None = None
         self._tray_stop_action: QAction | None = None
+        self._tray_reconnect_action: QAction | None = None
 
         self._bridge = _Bridge()
         self._bridge.streamError.connect(self._on_stream_error)
+
+        self._disconnect_watcher = SoftwareDisconnectWatcher(self)
+        self._disconnect_watcher.disconnectTriggered.connect(self._on_disconnect_hotkey)
+        self._disconnect_watcher.start()
 
         self._build_ui()
         self._setup_tray()
@@ -154,9 +162,9 @@ class MainWindow(QMainWindow):
         self.banner_text = QLabel("")
         self.banner_text.setWordWrap(True)
         banner_lay.addWidget(self.banner_text, 1)
-        reconnect = QPushButton("Reconnect")
-        reconnect.clicked.connect(self.discover)
-        banner_lay.addWidget(reconnect)
+        self.banner_action_btn = QPushButton("Reconnect")
+        self.banner_action_btn.clicked.connect(self._on_banner_action)
+        banner_lay.addWidget(self.banner_action_btn)
         close_btn = QPushButton("✕")
         close_btn.setProperty("role", "icon")
         close_btn.setFixedWidth(30)
@@ -191,6 +199,7 @@ class MainWindow(QMainWindow):
         self.settings_page.reconnectRequested.connect(self.discover)
         self.settings_page.rateChanged.connect(self._set_rate)
         self.settings_page.wiredOrderChanged.connect(self._set_wired_order)
+        self.settings_page.disconnectHotkeyChanged.connect(self._disconnect_watcher.set_mode)
 
         lay.addWidget(self._build_status_strip())
 
@@ -349,7 +358,8 @@ class MainWindow(QMainWindow):
             self.lighting_page.start_btn.setEnabled(True)
             self.settings_page.start_btn.setEnabled(True)
             self.settings_page.set_device(info, True, None)
-            if resume:
+            self._update_tray_actions()
+            if resume and not self._software_disconnected:
                 self.start_stream(skip_confirm=True)
         else:
             self.receiver_info = None
@@ -360,12 +370,14 @@ class MainWindow(QMainWindow):
             self.dot.setStyleSheet(f"color: {self._tokens['danger']}; font-size: 12px;")
             self.lighting_page.start_btn.setEnabled(False)
             self.settings_page.start_btn.setEnabled(False)
+            self.banner_action_btn.setText("Reconnect")
             self.show_banner(
                 "Hydra 10 not found. Plug in the USB cable (Wired mode) or 2.4 GHz dongle, "
                 "then press Reconnect."
                 + (f"  ({err})" if err else "")
             )
             self.settings_page.set_device(None, False, err)
+            self._update_tray_actions()
 
     def _check_hotplug(self):
         if self._quitting or (self._thread is not None and self._thread.isRunning()):
@@ -386,10 +398,12 @@ class MainWindow(QMainWindow):
                 self._paint_status_dot()
                 self.lighting_page.start_btn.setEnabled(False)
                 self.settings_page.start_btn.setEnabled(False)
+                self.banner_action_btn.setText("Reconnect")
                 self.show_banner(
                     "Hydra 10 disconnected. Plug in the USB cable or 2.4 GHz dongle to auto-reconnect."
                 )
                 self.settings_page.set_device(None, False, "Device unplugged")
+                self._update_tray_actions()
             return
 
         # New hardware appeared while disconnected
@@ -423,9 +437,24 @@ class MainWindow(QMainWindow):
         )
         self.dot.setStyleSheet(f"color: {colour}; font-size: 12px;")
 
-    def show_banner(self, text: str):
+    def show_banner(self, text: str, action_label: str = "Reconnect"):
+        self.banner_action_btn.setText(action_label)
         self.banner_text.setText("⚠  " + text)
         self.banner.setVisible(True)
+
+    def _on_banner_action(self):
+        if self._software_disconnected:
+            self.reconnect_software_rgb()
+        else:
+            self.discover()
+
+    def reconnect_software_rgb(self):
+        """Reconnect software RGB streaming after a hotkey disconnect or stop."""
+        self._software_disconnected = False
+        if not self.device_ok or self.receiver_info is None:
+            self.discover(resume_stream=True)
+            return
+        self.start_stream(skip_confirm=self._session_confirmed)
 
     # ------------------------------------------------------------------
     # Streaming
@@ -444,28 +473,34 @@ class MainWindow(QMainWindow):
                 self.lighting_page.apply_state_to_ui()
         if not skip_confirm and not dialogs.StartConfirmDialog.ask(self, info=self.receiver_info):
             return
+        self._session_confirmed = True
         try:
             ctrl = core.HydraController(self.receiver_info, rate=self.rate_profile)
             ctrl.start(self.state, self.engine,
                        on_error=lambda msg: self._bridge.streamError.emit(msg))
             self.controller = ctrl
+            self._software_disconnected = False
+            self.banner.setVisible(False)
             self._frames = 0
             self._chunks = 0
             self._error = None
             self._last_frames = 0
             self._last_fps_time = time.perf_counter()
             self._fps = None
+            self._disconnect_watcher.set_armed(True)
             self.lighting_page.set_streaming(True)
             self.settings_page.set_streaming(True)
             if self.receiver_info.is_wired:
-                self.lighting_page.set_page_status("Streaming · USB Wired (0x08)")
+                self.lighting_page.set_page_status("Streaming · USB Wired (0x08 · Fn+Esc to disconnect)")
+                self.status_left.setText("USB Wired · transient cmd 0x08 · Fn+Esc releases RGB")
             else:
-                self.lighting_page.set_page_status("Streaming · 2.4 GHz (0x88)")
+                self.lighting_page.set_page_status("Streaming · 2.4 GHz (0x88 · Fn+Esc to disconnect)")
+                self.status_left.setText("2.4 GHz dongle · transient cmd 0x88 · Fn+Esc releases RGB")
             self.settings_page.set_device(self.receiver_info, True, None)
-            if self._tray_stop_action is not None:
-                self._tray_stop_action.setEnabled(True)
+            self._update_tray_actions()
         except Exception as exc:
             self.controller = None
+            self._disconnect_watcher.set_armed(False)
             self.show_banner(f"Could not start: {exc}")
             QMessageBox.warning(self, "Could not start", str(exc))
 
@@ -480,6 +515,7 @@ class MainWindow(QMainWindow):
         self.state.wired_order = order if order in core.WIRED_CHANNEL_ORDERS else "RGB"
 
     def stop_stream(self, manual: bool = False):
+        self._disconnect_watcher.set_armed(False)
         if manual:
             self._resume_after_switch = False
         if self.controller is not None:
@@ -498,9 +534,33 @@ class MainWindow(QMainWindow):
         self.settings_page.set_streaming(False)
         self._fps = None
         self.lighting_page.set_page_status("Stopped · firmware lighting active")
-        if self._tray_stop_action is not None:
-            self._tray_stop_action.setEnabled(False)
+        self._update_tray_actions()
         self._update_stats()
+
+    def _on_disconnect_hotkey(self, trigger: str):
+        """Software-only disconnect triggered by Fn + Esc (typing stays 100% intact)."""
+        if self.controller is None:
+            return
+        self.stop_stream(manual=True)
+        self._software_disconnected = True
+        self.lighting_page.set_page_status(f"Disconnected ({trigger}) · onboard mode active")
+        self.status_left.setText(
+            f"Software RGB disconnected ({trigger}) · typing unaffected · onboard lighting active"
+        )
+        self.settings_page.conn_status.setText(
+            f"RGB interface released ({trigger}) · click Start or Reconnect RGB to resume"
+        )
+        self.show_banner(
+            f"Software RGB disconnected via {trigger}. Keyboard typing stays uninterrupted and onboard lighting is active.",
+            action_label="Reconnect RGB",
+        )
+        if self._tray is not None and self._tray.isVisible() and (not self.isVisible() or self.isMinimized()):
+            self._tray.showMessage(
+                "Portronics Hydra 10 RGB",
+                f"Software RGB disconnected ({trigger}). Onboard lighting active; use tray to reconnect.",
+                self.windowIcon(),
+                2200,
+            )
 
     def return_to_stock(self):
         self.stop_stream(manual=True)
@@ -561,7 +621,13 @@ class MainWindow(QMainWindow):
         open_act.triggered.connect(self.restore_from_tray)
         menu.addAction(open_act)
 
-        stop_act = QAction("Stop Lighting", self)
+        reconn_act = QAction("Start / Reconnect Software RGB", self)
+        reconn_act.setEnabled(False)
+        reconn_act.triggered.connect(self.reconnect_software_rgb)
+        menu.addAction(reconn_act)
+        self._tray_reconnect_action = reconn_act
+
+        stop_act = QAction("Disconnect Software RGB (Fn+Esc)", self)
         stop_act.setEnabled(False)
         stop_act.triggered.connect(lambda: self.stop_stream(manual=True))
         menu.addAction(stop_act)
@@ -576,6 +642,13 @@ class MainWindow(QMainWindow):
         tray.activated.connect(self._on_tray_activated)
         tray.show()
         self._tray = tray
+
+    def _update_tray_actions(self):
+        streaming = self.controller is not None
+        if self._tray_stop_action is not None:
+            self._tray_stop_action.setEnabled(streaming)
+        if self._tray_reconnect_action is not None:
+            self._tray_reconnect_action.setEnabled(bool(self.device_ok and not streaming))
 
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -633,6 +706,7 @@ class MainWindow(QMainWindow):
             return
 
         self.stop_stream(manual=True)
+        self._disconnect_watcher.stop()
         self.screen.close()
         self.lighting_page.shutdown()
         self.keybindings_page.shutdown()

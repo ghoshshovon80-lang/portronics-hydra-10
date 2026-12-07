@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from backend import rgb_controller as core
 from hydra_ui import profiles
+from hydra_ui.hotkeys import HOTKEY_MODES
 
 VERSION = "2.0"
 
@@ -49,6 +50,7 @@ class SettingsPage(QWidget):
     stopRequested = Signal()
     rateChanged = Signal(str)
     wiredOrderChanged = Signal(str)
+    disconnectHotkeyChanged = Signal(str)
 
     def __init__(self, state: core.LightingState, lighting, parent=None):
         super().__init__(parent)
@@ -142,7 +144,7 @@ class SettingsPage(QWidget):
         rate_row.addWidget(QLabel("Streaming rate"))
         self.rate_combo = QComboBox()
         self.rate_combo.addItem("Safe — 30 FPS wired / 60 chunks/s 2.4 GHz", "safe")
-        self.rate_combo.addItem("Fast — 60 FPS wired / 64 chunks/s 2.4 GHz", "fast")
+        self.rate_combo.addItem("Fast — 45 FPS wired (stable USB) / 64 chunks/s 2.4 GHz", "fast")
         self.rate_combo.currentIndexChanged.connect(
             lambda _i: self.rateChanged.emit(str(self.rate_combo.currentData()))
         )
@@ -162,9 +164,21 @@ class SettingsPage(QWidget):
         order_row.addStretch(1)
         inner.addLayout(order_row)
 
+        hotkey_row = QHBoxLayout()
+        hotkey_row.addWidget(QLabel("RGB disconnect shortcut"))
+        self.hotkey_combo = QComboBox()
+        for key, label in HOTKEY_MODES:
+            self.hotkey_combo.addItem(label, key)
+        self.hotkey_combo.currentIndexChanged.connect(
+            lambda _i: self.disconnectHotkeyChanged.emit(str(self.hotkey_combo.currentData()))
+        )
+        hotkey_row.addWidget(self.hotkey_combo)
+        hotkey_row.addStretch(1)
+        inner.addLayout(hotkey_row)
+
         self.rate_hint = QLabel(
-            "USB Wired (258A:010C) streams full-board frames at 30 or 60 FPS. "
-            "2.4 GHz dongle (3554:FA09) streams 6–7 chunks/frame up to ~64 chunks/s (~9–11 FPS)."
+            "USB Wired (258A:010C) streams full-board frames at 30 or 45 FPS with automatic "
+            "HidD_SetFeature recovery. Fn + Esc stops only software RGB while keeping typing active."
         )
         self.rate_hint.setObjectName("Faint")
         self.rate_hint.setWordWrap(True)
@@ -475,7 +489,7 @@ class SettingsPage(QWidget):
                 f"{info.mode_label} · {info.vid:04X}:{info.pid:04X} · usage page 0x{info.usage_page:04X}"
             )
             if info.is_wired:
-                self.conn_status.setText("Connected · USB Wired mode (30–60 FPS ready)")
+                self.conn_status.setText("Connected · USB Wired mode (30–45 FPS continuous)")
                 self.conn_report.setText(
                     "report 0x06 · 519-byte feature (cmd 0x08) verified"
                     if info.output_ok else "report 0x06 not found"
