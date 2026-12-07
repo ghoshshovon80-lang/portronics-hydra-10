@@ -1,0 +1,448 @@
+"""Qt application shell for Hydra 10 RGB."""
+
+from __future__ import annotations
+
+import time
+
+from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from backend import rgb_controller as core
+from hydra_ui import dialogs
+from hydra_ui.extras import ScreenSampler
+from hydra_ui.pages.lighting import LightingPage
+from hydra_ui.pages.settings import SettingsPage
+from hydra_ui.pages.keybindings import KeyBindingsPage
+from hydra_ui.theme import apply_theme, palette
+
+
+class DiscoveryThread(QThread):
+    done = Signal(object, object)
+
+    def run(self):
+        try:
+            infos = [r for r in core.find_receivers() if r.output_ok]
+            self.done.emit(infos, None)
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit([], str(exc))
+
+
+class MiniKeyboard(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.tokens: dict[str, str] = {}
+        self.setFixedSize(36, 22)
+
+    def set_palette(self, tokens):
+        self.tokens = tokens
+        self.update()
+
+    def paintEvent(self, _event):
+        if not self.tokens:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        unit = self.width() / 18.0
+        key_h = self.height() / 5.0
+        edge = QColor(self.tokens["muted"])
+        edge.setAlpha(170)
+        key_fill = QColor(self.tokens["muted"])
+        key_fill.setAlpha(60)
+        p.setPen(QPen(edge, 0.6))
+        p.setBrush(key_fill)
+        for key in core.KEYS:
+            rect = QRectF(key.x * unit, key.row * key_h, max(1.4, key.w * unit - 0.8), key_h - 0.8)
+            p.drawRoundedRect(rect, 1.1, 1.1)
+        p.end()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Hydra 10 RGB")
+        self.resize(1280, 800)
+        self.setMinimumSize(1100, 700)
+
+        self.state = core.LightingState()
+        self.screen = ScreenSampler()
+        self.engine = core.EffectEngine(self.screen.sample)
+        self.controller: core.HydraController | None = None
+        self.receiver_info: core.ReceiverInfo | None = None
+        self.device_ok = False
+        self.theme_name = "dark"
+        self.rate_profile = "safe"
+        self._thread: DiscoveryThread | None = None
+        self._frames = 0
+        self._chunks = 0
+        self._error: str | None = None
+        self._last_frames = 0
+        self._last_fps_time = time.perf_counter()
+        self._fps: float | None = None
+
+        self._bridge = _Bridge()
+        self._bridge.streamError.connect(self._on_stream_error)
+
+        self._build_ui()
+        self.apply_theme("dark")
+        self._timer = QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self._update_stats)
+        self._timer.start()
+
+        QTimer.singleShot(150, self.discover)
+
+    # ------------------------------------------------------------------
+    # Shell
+    # ------------------------------------------------------------------
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        lay = QVBoxLayout(root)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        lay.addWidget(self._build_top_bar())
+
+        self.banner = QFrame()
+        self.banner.setObjectName("Banner")
+        banner_lay = QHBoxLayout(self.banner)
+        banner_lay.setContentsMargins(14, 8, 14, 8)
+        banner_lay.setSpacing(10)
+        self.banner_text = QLabel("")
+        self.banner_text.setWordWrap(True)
+        banner_lay.addWidget(self.banner_text, 1)
+        reconnect = QPushButton("Reconnect")
+        reconnect.clicked.connect(self.discover)
+        banner_lay.addWidget(reconnect)
+        close_btn = QPushButton("✕")
+        close_btn.setProperty("role", "icon")
+        close_btn.setFixedWidth(30)
+        close_btn.clicked.connect(lambda: self.banner.setVisible(False))
+        banner_lay.addWidget(close_btn)
+        self.banner.setVisible(False)
+
+        banner_wrap = QWidget()
+        bw = QHBoxLayout(banner_wrap)
+        bw.setContentsMargins(18, 8, 18, 0)
+        bw.addWidget(self.banner)
+        lay.addWidget(banner_wrap)
+
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(18, 10, 18, 6)
+        self.pages = QStackedWidget()
+        self.lighting_page = LightingPage(self.state, self.engine)
+        self.settings_page = SettingsPage(self.state, self.lighting_page)
+        self.keybindings_page = KeyBindingsPage(self.state, self.engine)
+        self.pages.addWidget(self.lighting_page)
+        self.pages.addWidget(self.settings_page)
+        self.pages.addWidget(self.keybindings_page)
+        body_lay.addWidget(self.pages)
+        lay.addWidget(body, 1)
+
+        self.lighting_page.startRequested.connect(self.start_stream)
+        self.lighting_page.stopRequested.connect(self.stop_stream)
+        self.lighting_page.stockRequested.connect(self.return_to_stock)
+        self.settings_page.startRequested.connect(self.start_stream)
+        self.settings_page.stopRequested.connect(self.stop_stream)
+        self.settings_page.reconnectRequested.connect(self.discover)
+        self.settings_page.rateChanged.connect(self._set_rate)
+
+        lay.addWidget(self._build_status_strip())
+
+    def _build_top_bar(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("TopBar")
+        bar.setFixedHeight(64)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(18, 0, 18, 0)
+        lay.setSpacing(10)
+
+        self.mini = MiniKeyboard()
+        lay.addWidget(self.mini)
+
+        name_box = QVBoxLayout()
+        name_box.setSpacing(0)
+        name = QLabel("Hydra 10 RGB")
+        name.setObjectName("DeviceName")
+        name_box.addWidget(name)
+        sub = QLabel("Hydra  10 · 3554:FA09")
+        sub.setObjectName("Faint")
+        name_box.addWidget(sub)
+        lay.addLayout(name_box)
+
+        dot_row = QHBoxLayout()
+        dot_row.setSpacing(5)
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet("color: #9A9AA5; font-size: 12px;")
+        dot_row.addWidget(self.dot)
+        self.device_status = QLabel("Finding receiver…")
+        self.device_status.setObjectName("Muted")
+        dot_row.addWidget(self.device_status)
+        lay.addSpacing(8)
+        lay.addLayout(dot_row)
+
+        lay.addStretch(1)
+
+        tabs = QHBoxLayout()
+        tabs.setSpacing(4)
+        self.light_tab = QPushButton("Lighting Settings")
+        self.light_tab.setCheckable(True)
+        self.light_tab.setChecked(True)
+        self.light_tab.setProperty("role", "pill")
+        self.light_tab.clicked.connect(lambda: self.show_page(0))
+        tabs.addWidget(self.light_tab)
+
+        self.bind_tab = QPushButton("Key Bindings")
+        self.bind_tab.setCheckable(True)
+        self.bind_tab.setProperty("role", "pill")
+        self.bind_tab.setToolTip("Host-side remapping — not stored on the keyboard")
+        self.bind_tab.clicked.connect(lambda: self.show_page(2))
+        tabs.addWidget(self.bind_tab)
+
+        trigger = QPushButton("Trigger Settings")
+        trigger.setProperty("role", "pill")
+        trigger.setEnabled(False)
+        trigger.setToolTip("Not supported on this keyboard")
+        tabs.addWidget(trigger)
+        lay.addLayout(tabs)
+
+        lay.addStretch(1)
+
+        self.gear = QPushButton("⚙")
+        self.gear.setProperty("role", "icon")
+        self.gear.setToolTip("Settings")
+        self.gear.clicked.connect(lambda: self._show_settings(0))
+        lay.addWidget(self.gear)
+
+        self.theme_btn = QPushButton("☾")
+        self.theme_btn.setProperty("role", "icon")
+        self.theme_btn.setToolTip("Switch theme")
+        self.theme_btn.clicked.connect(self.toggle_theme)
+        lay.addWidget(self.theme_btn)
+
+        info = QPushButton("ⓘ")
+        info.setProperty("role", "icon")
+        info.setToolTip("Safety & about")
+        info.clicked.connect(lambda: self._show_settings(2))
+        lay.addWidget(info)
+        return bar
+
+    def _build_status_strip(self) -> QWidget:
+        strip = QFrame()
+        strip.setObjectName("StatusStrip")
+        strip.setFixedHeight(32)
+        lay = QHBoxLayout(strip)
+        lay.setContentsMargins(18, 0, 18, 0)
+        left = QLabel("Preview only · command 0x88 · no persistent writes")
+        left.setObjectName("Faint")
+        lay.addWidget(left)
+        lay.addStretch(1)
+        self.stats_label = QLabel("frames 0 · chunks 0")
+        self.stats_label.setObjectName("Mono")
+        lay.addWidget(self.stats_label)
+        return strip
+
+    def show_page(self, index: int):
+        self.pages.setCurrentIndex(index)
+        self.light_tab.setChecked(index == 0)
+        self.bind_tab.setChecked(index == 2)
+
+    def _show_settings(self, section: int):
+        self.settings_page.show_section(section)
+        self.show_page(1)
+
+    # ------------------------------------------------------------------
+    # Theme
+    # ------------------------------------------------------------------
+    def apply_theme(self, name: str):
+        self.theme_name = name
+        tokens = apply_theme(QApplication.instance(), name)
+        self._tokens = tokens
+        self.mini.set_palette(tokens)
+        self.lighting_page.apply_palette(tokens)
+        self.keybindings_page.apply_palette(tokens)
+        self.theme_btn.setText("☀" if name == "dark" else "☾")
+        self._paint_status_dot()
+
+    def toggle_theme(self):
+        self.apply_theme("light" if self.theme_name == "dark" else "dark")
+
+    # ------------------------------------------------------------------
+    # Discovery
+    # ------------------------------------------------------------------
+    def discover(self):
+        if self.controller is not None:
+            self.stop_stream()
+        self.device_status.setText("Finding receiver…")
+        self.dot.setStyleSheet("color: #9A9AA5; font-size: 12px;")
+        self.lighting_page.start_btn.setEnabled(False)
+        self.settings_page.start_btn.setEnabled(False)
+        self._thread = DiscoveryThread(self)
+        self._thread.done.connect(self._on_discovery)
+        self._thread.start()
+
+    def _on_discovery(self, infos, err):
+        if infos:
+            info = infos[0]
+            self.receiver_info = info
+            self.device_ok = True
+            self.banner.setVisible(False)
+            self.device_status.setText("Connected · report 0x13")
+            self.dot.setStyleSheet(f"color: {self._tokens['ok']}; font-size: 12px;")
+            self.lighting_page.start_btn.setEnabled(True)
+            self.settings_page.start_btn.setEnabled(True)
+            self.lighting_page.set_page_status("Receiver ready · preview only")
+            self.settings_page.set_device(info, True, None)
+        else:
+            self.receiver_info = None
+            self.device_ok = False
+            self.device_status.setText("Receiver not found")
+            self.dot.setStyleSheet(f"color: {self._tokens['danger']}; font-size: 12px;")
+            self.lighting_page.start_btn.setEnabled(False)
+            self.settings_page.start_btn.setEnabled(False)
+            self.show_banner(
+                "Hydra 10 receiver not found. Plug in the 2.4 GHz dongle, "
+                "switch the keyboard to 2.4 GHz mode, then press Reconnect."
+                + (f"  ({err})" if err else "")
+            )
+            self.settings_page.set_device(None, False, err)
+
+    def _paint_status_dot(self):
+        if not hasattr(self, "_tokens"):
+            return
+        colour = self._tokens["ok"] if self.device_ok else (
+            self._tokens["muted"] if self._thread and self._thread.isRunning()
+            else self._tokens["danger"]
+        )
+        self.dot.setStyleSheet(f"color: {colour}; font-size: 12px;")
+
+    def show_banner(self, text: str):
+        self.banner_text.setText("⚠  " + text)
+        self.banner.setVisible(True)
+
+    # ------------------------------------------------------------------
+    # Streaming
+    # ------------------------------------------------------------------
+    def start_stream(self):
+        if self.controller is not None:
+            return
+        if not self.device_ok or self.receiver_info is None:
+            self.show_banner("No receiver is available. Press Reconnect after replugging the dongle.")
+            return
+        if self.state.effect == "music" and not (
+            self.lighting_page.audio and self.lighting_page.audio.running
+        ):
+            if not self.lighting_page.enable_audio():
+                self.state.effect = "solid"
+                self.lighting_page.apply_state_to_ui()
+        if not dialogs.StartConfirmDialog.ask(self):
+            return
+        try:
+            ctrl = core.HydraController(self.receiver_info, rate=self.rate_profile)
+            ctrl.start(self.state, self.engine,
+                       on_error=lambda msg: self._bridge.streamError.emit(msg))
+            self.controller = ctrl
+            self._frames = 0
+            self._chunks = 0
+            self._error = None
+            self._last_frames = 0
+            self._last_fps_time = time.perf_counter()
+            self._fps = None
+            self.lighting_page.set_streaming(True)
+            self.settings_page.set_streaming(True)
+            self.lighting_page.set_page_status("Streaming · command 0x88")
+            self.settings_page.set_device(self.receiver_info, True, None)
+        except Exception as exc:
+            self.controller = None
+            self.show_banner(f"Could not start: {exc}")
+            QMessageBox.warning(self, "Could not start", str(exc))
+
+    def _set_rate(self, name: str):
+        """Pacing profile applies immediately to a running stream."""
+        self.rate_profile = name if name in core.RATE_PROFILES else "safe"
+        if self.controller is not None:
+            self.controller.set_rate(self.rate_profile)
+
+    def stop_stream(self):
+        if self.controller is not None:
+            try:
+                self.controller.stop()
+                self.controller.close()
+                self._frames = self.controller.frames_sent
+                self._chunks = self.controller.chunks_sent
+                self._error = self.controller.last_error
+            except Exception:
+                pass
+            self.controller = None
+        self.lighting_page.stop_audio()
+        self.lighting_page.set_streaming(False)
+        self.settings_page.set_streaming(False)
+        self._fps = None
+        self.lighting_page.set_page_status("Stopped · firmware lighting active")
+        self._update_stats()
+
+    def return_to_stock(self):
+        self.stop_stream()
+        dialogs.stock_message(self)
+
+    def _on_stream_error(self, message: str):
+        self.stop_stream()
+        self._error = message
+        self.show_banner(
+            f"Streaming stopped: {message}  Unplug the receiver, wait 5 seconds, "
+            "replug, then press Reconnect."
+        )
+        QMessageBox.warning(
+            self, "Streaming stopped",
+            f"{message}\n\nStop and unplug the receiver, wait 5 seconds, replug, "
+            "then check typing and the Fn lighting keys.",
+        )
+
+    # ------------------------------------------------------------------
+    # Stats / lifecycle
+    # ------------------------------------------------------------------
+    def _update_stats(self):
+        now = time.perf_counter()
+        if self.controller is not None:
+            frames = self.controller.frames_sent
+            chunks = self.controller.chunks_sent
+            self._error = self.controller.last_error
+            if now - self._last_fps_time >= 0.5:
+                delta = frames - self._last_frames
+                self._fps = delta / (now - self._last_fps_time)
+                self._last_frames = frames
+                self._last_fps_time = now
+        else:
+            frames, chunks = self._frames, self._chunks
+        fps_text = "—" if self._fps is None else f"{self._fps:.1f} fps"
+        self.stats_label.setText(
+            f"frames {frames} · chunks {chunks} · {fps_text}"
+            + (f" · error: {self._error}" if self._error else "")
+        )
+        self.settings_page.set_stats(frames, chunks, self._fps, self._error)
+
+    def closeEvent(self, event):
+        self.stop_stream()
+        self.lighting_page.shutdown()
+        self.keybindings_page.shutdown()
+        if self._thread is not None and self._thread.isRunning():
+            self._thread.wait(1500)
+        super().closeEvent(event)
+
+
+class _Bridge(QObject):
+    streamError = Signal(str)

@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local hardware/config captures (contain machine-specific identifiers)
+diagnostics/
+tools/discovery_raw.json
+*_backup.json
+vid_pid_report.txt
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+
+# User lighting profiles
+profiles/
+
+# Host-side key bindings (per-PC)
+bindings.json
+
+# PyInstaller build output & archives
+build/
+dist/
+*.spec
+*.lnk
+*.zip
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
