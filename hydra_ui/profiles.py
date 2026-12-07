@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -10,9 +11,25 @@ from pathlib import Path
 from backend import rgb_controller as core
 
 
+def resource_path(relative_path: str | Path) -> Path:
+    """Resolve bundled read-only asset paths (supports PyInstaller sys._MEIPASS)."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    return base / relative_path
+
+
 def app_dir() -> Path:
+    """Return writable data directory for profiles and host-side key bindings."""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        exe_dir = Path(sys.executable).resolve().parent
+        try:
+            probe = exe_dir / ".write_probe"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return exe_dir
+        except OSError:
+            local_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "PortronicsHydra10"
+            local_dir.mkdir(parents=True, exist_ok=True)
+            return local_dir
     return Path(__file__).resolve().parent.parent
 
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -13,9 +13,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -26,7 +28,17 @@ from hydra_ui.extras import ScreenSampler
 from hydra_ui.pages.lighting import LightingPage
 from hydra_ui.pages.settings import SettingsPage
 from hydra_ui.pages.keybindings import KeyBindingsPage
+from hydra_ui.profiles import resource_path
 from hydra_ui.theme import apply_theme, palette
+
+
+def load_app_icon() -> QIcon:
+    """Load the bundled multi-size application icon."""
+    for rel in ("assets/app_icon.ico", "assets/hydra10.ico"):
+        icon_path = resource_path(rel)
+        if icon_path.exists():
+            return QIcon(str(icon_path))
+    return QIcon()
 
 
 class DiscoveryThread(QThread):
@@ -72,7 +84,10 @@ class MiniKeyboard(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Hydra 10 RGB")
+        self.setWindowTitle("Portronics Hydra 10 RGB")
+        icon = load_app_icon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
         self.resize(1280, 800)
         self.setMinimumSize(1100, 700)
 
@@ -91,11 +106,16 @@ class MainWindow(QMainWindow):
         self._last_frames = 0
         self._last_fps_time = time.perf_counter()
         self._fps: float | None = None
+        self._quitting = False
+        self._tray_notified = False
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_stop_action: QAction | None = None
 
         self._bridge = _Bridge()
         self._bridge.streamError.connect(self._on_stream_error)
 
         self._build_ui()
+        self._setup_tray()
         self.apply_theme("dark")
         self._timer = QTimer(self)
         self._timer.setInterval(500)
@@ -366,6 +386,8 @@ class MainWindow(QMainWindow):
             self.settings_page.set_streaming(True)
             self.lighting_page.set_page_status("Streaming · command 0x88")
             self.settings_page.set_device(self.receiver_info, True, None)
+            if self._tray_stop_action is not None:
+                self._tray_stop_action.setEnabled(True)
         except Exception as exc:
             self.controller = None
             self.show_banner(f"Could not start: {exc}")
@@ -393,6 +415,8 @@ class MainWindow(QMainWindow):
         self.settings_page.set_streaming(False)
         self._fps = None
         self.lighting_page.set_page_status("Stopped · firmware lighting active")
+        if self._tray_stop_action is not None:
+            self._tray_stop_action.setEnabled(False)
         self._update_stats()
 
     def return_to_stock(self):
@@ -435,12 +459,87 @@ class MainWindow(QMainWindow):
         )
         self.settings_page.set_stats(frames, chunks, self._fps, self._error)
 
+    # ------------------------------------------------------------------
+    # System tray
+    # ------------------------------------------------------------------
+    def _setup_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self.windowIcon(), self)
+        tray.setToolTip("Portronics Hydra 10 RGB Controller")
+
+        menu = QMenu(self)
+        open_act = QAction("Open Controller", self)
+        open_act.triggered.connect(self.restore_from_tray)
+        menu.addAction(open_act)
+
+        stop_act = QAction("Stop Lighting (0x88)", self)
+        stop_act.setEnabled(False)
+        stop_act.triggered.connect(self.stop_stream)
+        menu.addAction(stop_act)
+        self._tray_stop_action = stop_act
+
+        menu.addSeparator()
+        exit_act = QAction("Exit", self)
+        exit_act.triggered.connect(self.exit_application)
+        menu.addAction(exit_act)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            if self.isVisible() and not self.isMinimized():
+                self.raise_()
+                self.activateWindow()
+            else:
+                self.restore_from_tray()
+
+    def restore_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def exit_application(self):
+        self._quitting = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def changeEvent(self, event):
+        if (
+            event.type() == QEvent.WindowStateChange
+            and self.isMinimized()
+            and self._tray is not None
+            and not self._quitting
+        ):
+            QTimer.singleShot(0, self.hide)
+        super().changeEvent(event)
+
     def closeEvent(self, event):
+        if not self._quitting and self._tray is not None and self._tray.isVisible():
+            event.ignore()
+            self.hide()
+            if not self._tray_notified:
+                self._tray.showMessage(
+                    "Portronics Hydra 10 RGB",
+                    "Still running in the system tray. Click to open or right-click to Exit.",
+                    self.windowIcon(),
+                    2500,
+                )
+                self._tray_notified = True
+            return
+
         self.stop_stream()
         self.lighting_page.shutdown()
         self.keybindings_page.shutdown()
         if self._thread is not None and self._thread.isRunning():
             self._thread.wait(1500)
+        if self._tray is not None:
+            self._tray.hide()
         super().closeEvent(event)
 
 

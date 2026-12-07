@@ -29,10 +29,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-for _dll_dir in (
+_dll_candidates = [
     Path(__file__).resolve().parent.parent,
     Path(__file__).resolve().parent.parent.parent,
-):
+]
+_meipass = getattr(sys, "_MEIPASS", None)
+if _meipass:
+    _dll_candidates.insert(0, Path(_meipass))
+
+for _dll_dir in _dll_candidates:
     if sys.platform == "win32" and _dll_dir.is_dir():
         os.environ["PATH"] = f"{_dll_dir}{os.pathsep}{os.environ.get('PATH', '')}"
         if hasattr(os, "add_dll_directory"):

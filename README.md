@@ -41,8 +41,11 @@ hydra10-rgb/
 | `hydra_ui/remap.py` | host-side Windows keyboard hook and binding storage |
 | `hydra_ui/pages/keybindings.py` | Key Bindings page |
 | `legacy/gui.py` | legacy Tkinter GUI (kept for reference) |
-| `assets/hydra10.ico` | application and shortcut icon |
+| `assets/app_icon.ico` | branded RGB keyboard application and shortcut icon |
+| `assets/hydra10.ico` | legacy application icon |
+| `installer/PortronicsHydra10.iss` | Inno Setup Windows installer script |
 | `launchers/Launch Hydra 10 RGB.cmd` | console-free launcher |
+| `launchers/build_exe.bat` | PyInstaller standalone `.exe` build script |
 | `tools/discover_hid.py` | read-only HID enumeration + descriptor parser |
 | `tools/dump_descriptor.py` | read-only report-descriptor dump |
 | `tools/snapshot.ps1` | records PnP/driver config locally |
@@ -67,27 +70,37 @@ a `_HidDeviceCompat` adapter while keeping the strict `0x88`-only safety model).
 `PySide6` provides the Qt GUI. `Pillow`, `numpy`, and `soundcard` enable the
 optional screen-sync and music-reactive effects.
 
-### Double-click launcher
+### Download & Run Without Python (Recommended for End-Users)
+
+1. Download **`PortronicsHydra10.exe`** (or **`PortronicsHydra10-Setup.exe`**) from the [GitHub Releases](https://github.com/ghoshshovon80-lang/portronics-hydra-10/releases) page.
+2. Plug in your **2.4 GHz USB receiver** and switch the Hydra 10 keyboard to **2.4 GHz mode**.
+3. Double-click `PortronicsHydra10.exe` — no Python installation is required.
+   - **System Tray:** Minimizing or closing (`✕`) sends the app to the **Windows System Tray** so lighting and host-side key bindings stay active. Click the tray icon to reopen, or right-click $\rightarrow$ **Exit** to quit completely.
+   - *(Note: If Windows Defender / SmartScreen warns about an unsigned app, click **More info $\rightarrow$ Run anyway**. On PCs with **Smart App Control** enabled, run from Python source using `launchers/Launch Hydra 10 RGB.cmd` instead.)*
+
+### Double-click launcher (from source)
 
 - `launchers/Launch Hydra 10 RGB.cmd` starts the Qt GUI with `pythonw`, so no
   console window appears.
-- `Hydra 10 RGB.lnk` (created in the project folder and on the Desktop) does the
-  same and uses the project icon.
+- `Portronics Hydra 10.lnk` (on the Desktop / Start Menu) launches the standalone
+  application directly with the custom RGB keyboard icon.
 
-### Standalone executable
+### Build Standalone `.exe` from Source
+
+Run `launchers\build_exe.bat` or execute:
 
 ```powershell
-py -3.12 -m pip install pyinstaller
-py -3.12 -m PyInstaller --noconfirm --clean --onefile --windowed ^
-  --name Hydra10RGB --icon assets\hydra10.ico ^
-  --add-data "assets;assets" ^
+python -m pip install pyinstaller
+python -m PyInstaller --noconfirm --clean --onefile --windowed ^
+  --name PortronicsHydra10 --icon assets\app_icon.ico ^
+  --add-data "assets;assets" --add-binary "hidapi.dll;." ^
+  --hidden-import hid --hidden-import PIL.ImageGrab --hidden-import numpy ^
   --collect-all hid --collect-all soundcard gui_qt.py
 ```
 
-The result is `dist/Hydra10RGB.exe`. A one-file Qt build is large and takes a
-few seconds to unpack at launch. Some managed Windows machines enable **Smart
-App Control**, which blocks unsigned executables; use the `.cmd`/`.lnk` launcher
-there instead.
+The output is `dist/PortronicsHydra10.exe`. To build a Windows Start Menu +
+Desktop installer (`PortronicsHydra10-Setup.exe`), compile
+`installer/PortronicsHydra10.iss` with Inno Setup 6+.
 
 ---
 

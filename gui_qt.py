@@ -1,27 +1,41 @@
-"""PySide6 entry point for Hydra 10 RGB."""
+"""PySide6 entry point for Portronics Hydra 10 RGB."""
 
 from __future__ import annotations
 
+import ctypes
 import sys
-from pathlib import Path
 
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
-from hydra_ui.main_window import MainWindow
+from hydra_ui.main_window import MainWindow, load_app_icon
 from hydra_ui.theme import app_font
 
 
+def _set_windows_app_id() -> None:
+    """Assign an explicit AppUserModelID so Windows Taskbar uses our custom icon."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "portronics.hydra10.rgb.controller"
+            )
+        except Exception:
+            pass
+
+
 def main() -> int:
+    _set_windows_app_id()
     app = QApplication(sys.argv)
-    app.setApplicationName("Hydra 10 RGB")
-    app.setOrganizationName("Hydra 10 RGB")
+    app.setApplicationName("Portronics Hydra 10 RGB")
+    app.setOrganizationName("Portronics Hydra 10")
     app.setStyle("Fusion")
     app.setFont(app_font())
 
-    icon_path = Path(__file__).resolve().parent / "assets" / "hydra10.ico"
-    if icon_path.exists():
-        app.setWindowIcon(QIcon(str(icon_path)))
+    icon = load_app_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
+
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        app.setQuitOnLastWindowClosed(False)
 
     window = MainWindow()
     window.show()

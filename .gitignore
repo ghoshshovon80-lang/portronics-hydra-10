@@ -26,9 +26,10 @@ profiles/
 # Host-side key bindings (per-PC)
 bindings.json
 
-# PyInstaller build output & archives
+# PyInstaller & Inno Setup build output & archives
 build/
 dist/
+installer/Output/
 *.spec
 *.lnk
 *.zip
