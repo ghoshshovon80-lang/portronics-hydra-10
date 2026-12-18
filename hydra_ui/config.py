@@ -9,7 +9,7 @@ from pathlib import Path
 
 from hydra_ui.profiles import app_dir
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 GITHUB_REPO = "ghoshshovon80-lang/portronics-hydra-10"
 SETTINGS_PATH = app_dir() / "settings.json"
 RUN_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"

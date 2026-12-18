@@ -331,10 +331,10 @@ class SyncStudioPage(QWidget):
         self.screen_badge.style().polish(self.screen_badge)
 
         if audio_running:
-            self.music_badge.setText("● Loopback Active")
+            self.music_badge.setText("● Always-Wake Active")
             self.music_badge.setObjectName("BadgeConnected")
             self.music_btn.setText("Stop Music Sync")
-            self.audio_device_lbl.setText(f"Loopback: {device_name or 'Default Device'}")
+            self.audio_device_lbl.setText(f"Loopback: {device_name or 'Default Device'} · Idle sleep paused")
         else:
             self.music_badge.setText("Audio Standby" if AudioReactive.available() else "Unavailable")
             self.music_badge.setObjectName("BadgeNeutral")

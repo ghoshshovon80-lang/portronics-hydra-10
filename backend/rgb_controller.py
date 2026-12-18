@@ -404,6 +404,12 @@ def _lerp_rgb(
     )
 
 
+def _safe_unit(val: float) -> float:
+    if not isinstance(val, (int, float)) or not math.isfinite(val):
+        return 0.0
+    return max(0.0, min(1.0, float(val)))
+
+
 def _sysmon_color(load: float) -> tuple[int, int, int]:
     """Interpolate cool blue -> green -> amber -> red for 0..1 load/temp."""
     t = max(0.0, min(1.0, load))
@@ -503,18 +509,20 @@ class EffectEngine:
             return out
 
         if effect == "music":
-            level = max(0.0, min(1.0, state.level))
-            bass = max(0.0, min(1.0, state.bass))
-            mid = max(0.0, min(1.0, state.mid))
-            treble = max(0.0, min(1.0, state.treble))
-            floor = max(0.05, min(0.45, state.music_floor))
+            level = _safe_unit(state.level)
+            bass = _safe_unit(state.bass)
+            mid = _safe_unit(state.mid)
+            treble = _safe_unit(state.treble)
+            floor = max(0.08, min(0.45, float(state.music_floor) if math.isfinite(state.music_floor) else 0.16))
+            # Subtle breathing shimmer keeps ambient floor alive during silent pauses
+            shimmer = 0.90 + 0.10 * math.sin(t_ms * 0.0022)
             pal = state.music_palette
 
             if pal == "spectrum":
                 hue_base = (t_ms * 0.04 + bass * 90.0) % 360.0
                 for led, row, col, dist in _KEY_GEO:
                     band = bass if row >= 3 else (mid if row >= 1 else treble)
-                    energy = max(floor, min(1.0, floor + (1.0 - floor) * (0.55 * band + 0.45 * level)))
+                    energy = max(floor * shimmer, min(1.0, floor + (1.0 - floor) * (0.55 * band + 0.45 * level)))
                     r, g, bl = hsv_to_rgb((hue_base + col * 140 + row * 22) % 360.0, 0.95, 1.0)
                     k = bk * energy
                     out[led] = (int(round(r * k)), int(round(g * k)), int(round(bl * k)))
@@ -532,18 +540,20 @@ class EffectEngine:
                     else:
                         c = c_treb
                         band = max(treble, level * 0.6)
-                    energy = max(floor, min(1.0, floor + (1.0 - floor) * band * 1.15))
+                    energy = max(floor * shimmer, min(1.0, floor + (1.0 - floor) * band * 1.15))
                     k = bk * energy
                     out[led] = (int(round(c[0] * k)), int(round(c[1] * k)), int(round(c[2] * k)))
                 return out
 
-            # Default "base" palette: keeps ambient glow floor during silent pauses
-            fr, fg, fb = base
-            ambient = bk * floor
+            # Default "base" palette: guaranteed non-zero ambient glow floor during silent pauses
+            fr, fg, fb = base if (base[0] + base[1] + base[2]) > 0 else (34, 211, 238)
+            ambient = bk * floor * shimmer
             dim = bk * (floor + (1.0 - floor) * level)
             mr = max(int(round(fr * ambient)), int(min(255, bass * 255 * 1.25) * dim))
             mg = max(int(round(fg * ambient)), int(min(255, mid * 255 * 1.25) * dim))
             mb = max(int(round(fb * ambient)), int(min(255, treble * 255 * 1.25) * dim))
+            if mr == 0 and mg == 0 and mb == 0 and bk > 0.01:
+                mr, mg, mb = max(1, int(round(fr * ambient))), max(1, int(round(fg * ambient))), max(1, int(round(fb * ambient)))
             for led, _, _, _ in _KEY_GEO:
                 out[led] = (mr, mg, mb)
             return out

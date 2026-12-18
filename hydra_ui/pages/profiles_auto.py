@@ -533,8 +533,13 @@ class ProfilesAutomationPage(QWidget):
         suffix = f" → Profile: {matched_profile}" if matched_profile else ""
         self.fg_label.setText(f"Active Window: {exe or '—'} ({short_title or 'Desktop'}){suffix}")
 
-    def update_idle_status(self, is_idle: bool, idle_secs: float, timeout_min: int):
-        if timeout_min <= 0:
+    def update_idle_status(
+        self, is_idle: bool, idle_secs: float, timeout_min: int, suppressed: bool = False
+    ):
+        if suppressed:
+            self.idle_badge.setText("● Always-Wake (Music)")
+            self.idle_badge.setObjectName("BadgeConnected")
+        elif timeout_min <= 0:
             self.idle_badge.setText("Timer Off")
             self.idle_badge.setObjectName("BadgeNeutral")
         elif is_idle:

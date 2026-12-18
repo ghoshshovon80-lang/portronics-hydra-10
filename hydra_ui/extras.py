@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import math
 import sys
 import threading
 import time
@@ -347,6 +348,9 @@ class AudioReactive:
             vals = spec[idx]
             return float(np.sqrt(np.mean(vals * vals)))
 
+        def _safe_f(val: float) -> float:
+            return float(val) if math.isfinite(val) else 0.0
+
         def run():
             ring = np.zeros(self.FFT_FRAMES, dtype=np.float32)
             lvl = bass = mid = treble = 0.0
@@ -364,46 +368,71 @@ class AudioReactive:
                     with cur_mic.recorder(samplerate=self.SAMPLE_RATE, channels=2) as rec:
                         while not self._stop.is_set():
                             data = rec.record(numframes=self.BLOCK_FRAMES)
+                            if data is None or len(data) == 0:
+                                # Empty buffer during silence/track switch: decay cleanly without NaN
+                                lvl = self._smooth(lvl, 0.0)
+                                bass = self._smooth(bass, 0.0)
+                                mid = self._smooth(mid, 0.0)
+                                treble = self._smooth(treble, 0.0)
+                                self.state.level = lvl
+                                self.state.bass = bass
+                                self.state.mid = mid
+                                self.state.treble = treble
+                                self._stop.wait(0.015)
+                                continue
+
                             mono = data.mean(axis=1).astype(np.float32, copy=False)
+                            if not np.isfinite(mono).all():
+                                mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
                             hop = len(mono)
+                            if hop == 0:
+                                continue
                             if hop >= self.FFT_FRAMES:
                                 ring[:] = mono[-self.FFT_FRAMES:]
                             else:
                                 ring[:-hop] = ring[hop:]
                                 ring[-hop:] = mono
 
-                            rms = float(np.sqrt(np.mean(mono * mono)))
+                            rms = _safe_f(float(np.sqrt(np.mean(mono * mono))))
                             rms_peak = max(0.06, rms_peak * 0.994, rms)
                             spec = np.abs(np.fft.rfft(ring * window))
 
-                            raw_b = _band_rms(spec, bass_idx)
-                            raw_m = _band_rms(spec, mid_idx)
-                            raw_t = _band_rms(spec, treble_idx)
+                            raw_b = _safe_f(_band_rms(spec, bass_idx))
+                            raw_m = _safe_f(_band_rms(spec, mid_idx))
+                            raw_t = _safe_f(_band_rms(spec, treble_idx))
 
                             bass_peak = max(14.0, bass_peak * 0.994, raw_b)
                             mid_peak = max(9.0, mid_peak * 0.994, raw_m)
                             treble_peak = max(5.5, treble_peak * 0.994, raw_t)
 
                             sens = self.sensitivity
-                            nb = min(1.0, (raw_b / bass_peak) * sens)
-                            nm = min(1.0, (raw_m / mid_peak) * sens)
-                            nt = min(1.0, (raw_t / treble_peak) * sens)
+                            nb = min(1.0, max(0.0, (raw_b / bass_peak) * sens))
+                            nm = min(1.0, max(0.0, (raw_m / mid_peak) * sens))
+                            nt = min(1.0, max(0.0, (raw_t / treble_peak) * sens))
 
                             bass_avg = bass_avg * 0.90 + nb * 0.10
                             beat_boost = max(0.0, (nb - bass_avg) * 1.6)
                             nb = min(1.0, nb + beat_boost * 0.45)
-                            nlvl = min(1.0, max((rms / rms_peak) * sens, nb * 0.85))
+                            nlvl = min(1.0, max(0.0, max((rms / rms_peak) * sens, nb * 0.85)))
 
                             lvl = self._smooth(lvl, nlvl)
                             bass = self._smooth(bass, nb)
                             mid = self._smooth(mid, nm)
                             treble = self._smooth(treble, nt)
 
-                            self.state.level = lvl
-                            self.state.bass = bass
-                            self.state.mid = mid
-                            self.state.treble = treble
+                            self.state.level = _safe_f(lvl)
+                            self.state.bass = _safe_f(bass)
+                            self.state.mid = _safe_f(mid)
+                            self.state.treble = _safe_f(treble)
                 except Exception:
+                    lvl = self._smooth(lvl, 0.0)
+                    bass = self._smooth(bass, 0.0)
+                    mid = self._smooth(mid, 0.0)
+                    treble = self._smooth(treble, 0.0)
+                    self.state.level = lvl
+                    self.state.bass = bass
+                    self.state.mid = mid
+                    self.state.treble = treble
                     if not self._stop.is_set():
                         self._stop.wait(0.25)
 

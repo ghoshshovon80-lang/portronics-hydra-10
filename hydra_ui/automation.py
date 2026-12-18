@@ -188,14 +188,34 @@ class IdleMonitor(QObject):
         self.timeout_min: int = 0
         self.action: str = "dim"
         self._is_idle = False
+        self._suppressed = False
+        self._unsuppressed_at = time.monotonic()
         self._timer = QTimer(self)
         self._timer.setInterval(300)
         self._timer.timeout.connect(self._poll)
         self._timer.start()
 
+    @property
+    def suppressed(self) -> bool:
+        return self._suppressed
+
+    def set_suppressed(self, suppressed: bool) -> None:
+        suppressed = bool(suppressed)
+        if suppressed == self._suppressed:
+            return
+        self._suppressed = suppressed
+        if suppressed:
+            if self._is_idle:
+                self._is_idle = False
+            self.idleStateChanged.emit(False, 1.0)
+        else:
+            self._unsuppressed_at = time.monotonic()
+
     def configure(self, timeout_min: int, action: str) -> None:
         self.timeout_min = max(0, int(timeout_min))
         self.action = action if action in ("dim", "off") else "dim"
+        if self._suppressed:
+            return
         if self.timeout_min == 0 and self._is_idle:
             self._is_idle = False
             self.idleStateChanged.emit(False, 1.0)
@@ -204,12 +224,15 @@ class IdleMonitor(QObject):
             self.idleStateChanged.emit(True, mult)
 
     def current_idle_seconds(self) -> float:
-        return get_idle_seconds()
+        if self._suppressed:
+            return 0.0
+        since_resume = max(0.0, time.monotonic() - self._unsuppressed_at)
+        return min(get_idle_seconds(), since_resume)
 
     def _poll(self):
-        if self.timeout_min <= 0:
+        if self._suppressed or self.timeout_min <= 0:
             return
-        idle_s = get_idle_seconds()
+        idle_s = self.current_idle_seconds()
         threshold_s = self.timeout_min * 60.0
         now_idle = idle_s >= threshold_s
         if now_idle != self._is_idle:

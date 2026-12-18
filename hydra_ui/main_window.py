@@ -495,6 +495,7 @@ class MainWindow(QMainWindow):
         self._reactive_watcher.set_enabled(
             self.state.effect == "reactive" and self.cfg.reactive_enabled
         )
+        self._sync_idle_suppression()
         self.lighting_page.apply_state_to_ui()
         self.dashboard_page.refresh_profiles(name)
         self.sync_page.update_status(bool(self.audio and self.audio.running), self.audio.device_name if self.audio else "")
@@ -524,6 +525,7 @@ class MainWindow(QMainWindow):
 
         self.state.effect = key
         self._reactive_watcher.set_enabled(key == "reactive" and self.cfg.reactive_enabled)
+        self._sync_idle_suppression()
         self.lighting_page.apply_state_to_ui()
         self.sync_page.update_status(bool(self.audio and self.audio.running), self.audio.device_name if self.audio else "")
         self._update_tray_actions()
@@ -571,6 +573,13 @@ class MainWindow(QMainWindow):
             self.audio.stop()
             self.audio = None
             self.sync_page.update_status(False, "")
+        self._sync_idle_suppression()
+
+    def _sync_idle_suppression(self):
+        music_active = (self.state.effect == "music") and (self.audio is not None and self.audio.running)
+        self._idle_monitor.set_suppressed(music_active)
+        if music_active:
+            self.state.idle_multiplier = 1.0
 
     def _toggle_music(self):
         if self.audio and self.audio.running:
@@ -650,9 +659,12 @@ class MainWindow(QMainWindow):
         self._idle_monitor.configure(timeout_min, action)
 
     def _on_idle_changed(self, is_idle: bool, multiplier: float):
-        self.state.idle_multiplier = multiplier
+        self.state.idle_multiplier = 1.0 if self._idle_monitor.suppressed else multiplier
         self.profiles_page.update_idle_status(
-            is_idle, self._idle_monitor.current_idle_seconds(), self.cfg.idle_timeout_min
+            is_idle,
+            self._idle_monitor.current_idle_seconds(),
+            self.cfg.idle_timeout_min,
+            suppressed=self._idle_monitor.suppressed,
         )
 
     # ------------------------------------------------------------------
@@ -981,6 +993,7 @@ class MainWindow(QMainWindow):
             self.state.idle_multiplier < 0.99,
             self._idle_monitor.current_idle_seconds(),
             self.cfg.idle_timeout_min,
+            suppressed=self._idle_monitor.suppressed,
         )
 
     # ------------------------------------------------------------------
