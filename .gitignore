@@ -23,14 +23,16 @@ vid_pid_report.txt
 # User lighting profiles
 profiles/
 
-# Host-side key bindings (per-PC)
+# Host-side key bindings & app settings (per-PC)
 bindings.json
+settings.json
 
 # PyInstaller & Inno Setup build output & archives
 build/
 dist/
 installer/Output/
 *.spec
+!PortronicsHydra10.spec
 *.lnk
 *.zip
 

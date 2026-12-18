@@ -1,4 +1,4 @@
-"""Optional host-side screen and audio samplers used by the Qt GUI."""
+"""Host-side screen and audio samplers used by the Qt GUI."""
 
 from __future__ import annotations
 
@@ -9,6 +9,37 @@ import threading
 import time
 
 from backend import rgb_controller as core
+
+SCREEN_ZONES = (
+    ("full", "Full Screen"),
+    ("center", "Center Focus (60%)"),
+    ("bottom", "Taskbar / Bottom Edge"),
+    ("top", "Top Ambient Edge"),
+)
+
+
+def _boost_saturation(r: int, g: int, b: int, boost: float) -> tuple[int, int, int]:
+    if boost <= 1.01:
+        return r, g, b
+    avg = (r + g + b) / 3.0
+    nr = int(max(0, min(255, round(avg + (r - avg) * boost))))
+    ng = int(max(0, min(255, round(avg + (g - avg) * boost))))
+    nb = int(max(0, min(255, round(avg + (b - avg) * boost))))
+    return nr, ng, nb
+
+
+def _zone_bounds(w: int, h: int, zone: str) -> tuple[int, int, int, int]:
+    if zone == "center":
+        sw = max(1, int(w * 0.60))
+        sh = max(1, int(h * 0.60))
+        return (w - sw) // 2, (h - sh) // 2, sw, sh
+    if zone == "bottom":
+        sh = max(1, int(h * 0.35))
+        return 0, h - sh, w, sh
+    if zone == "top":
+        sh = max(1, int(h * 0.35))
+        return 0, 0, w, sh
+    return 0, 0, w, h
 
 
 class _Win32ScreenGrabber:
@@ -31,8 +62,6 @@ class _Win32ScreenGrabber:
         self._old_bmp = None
         self._bits_ptr = ctypes.c_void_p()
         self._buf_type = ctypes.c_ubyte * (self.W * self.H * 4)
-        self._screen_w = 0
-        self._screen_h = 0
         self._init_gdi()
 
     def _configure_prototypes(self) -> None:
@@ -104,16 +133,16 @@ class _Win32ScreenGrabber:
             self.close()
             raise RuntimeError("CreateDIBSection failed")
         self._old_bmp = self._gdi32.SelectObject(self._hdc_mem, self._hbmp)
-        # HALFTONE = 4 gives smooth area-averaged colour sampling instead of nearest-pixel aliasing
-        self._gdi32.SetStretchBltMode(self._hdc_mem, 4)
+        self._gdi32.SetStretchBltMode(self._hdc_mem, 4)  # HALFTONE
         self._raw = self._buf_type.from_address(self._bits_ptr.value)
 
-    def grab_into(self, offsets: list[int]) -> list[tuple[int, int, int]]:
+    def grab_into(self, offsets: list[int], zone: str = "full") -> list[tuple[int, int, int]]:
         w = self._user32.GetSystemMetrics(0) or 1920
         h = self._user32.GetSystemMetrics(1) or 1080
+        sx, sy, sw, sh = _zone_bounds(w, h, zone)
         ok = self._gdi32.StretchBlt(
             self._hdc_mem, 0, 0, self.W, self.H,
-            self._hdc_screen, 0, 0, w, h,
+            self._hdc_screen, sx, sy, sw, sh,
             0x00CC0020,  # SRCCOPY
         )
         if not ok:
@@ -152,9 +181,7 @@ class _Win32ScreenGrabber:
 
 
 class ScreenSampler:
-    """Samples the primary display into 68 key colours (local only)."""
-
-    CACHE_TTL_S = 0.016  # ~60 Hz cap for wired USB, near-zero CPU via Win32 DIB StretchBlt
+    """Samples the primary display into 68 key colours with zone, FPS cap & saturation boost."""
 
     def __init__(self):
         self._cache: list[tuple[int, int, int]] = []
@@ -167,6 +194,12 @@ class ScreenSampler:
         self._gdi: _Win32ScreenGrabber | None = None
         self._gdi_failed = sys.platform != "win32"
 
+        # Tunables
+        self.zone: str = "full"
+        self.fps_cap: int = 30
+        self.saturation_boost: float = 1.25
+        self.smoothing: float = 0.35  # 0.0 = instant, 0.85 = ultra-smooth
+
     @staticmethod
     def available() -> bool:
         if sys.platform == "win32":
@@ -177,6 +210,23 @@ class ScreenSampler:
         except Exception:
             return False
 
+    def configure(
+        self,
+        zone: str | None = None,
+        fps_cap: int | None = None,
+        saturation_boost: float | None = None,
+        smoothing: float | None = None,
+    ) -> None:
+        with self._lock:
+            if zone is not None:
+                self.zone = zone
+            if fps_cap is not None:
+                self.fps_cap = max(5, min(60, int(fps_cap)))
+            if saturation_boost is not None:
+                self.saturation_boost = max(1.0, min(2.2, float(saturation_boost)))
+            if smoothing is not None:
+                self.smoothing = max(0.0, min(0.88, float(smoothing)))
+
     def close(self) -> None:
         with self._lock:
             if self._gdi is not None:
@@ -186,7 +236,8 @@ class ScreenSampler:
     def sample(self) -> list[tuple[int, int, int]]:
         with self._lock:
             now = time.perf_counter()
-            if self._cache and now - self._t < self.CACHE_TTL_S:
+            ttl = 1.0 / max(5, min(60, self.fps_cap))
+            if self._cache and now - self._t < ttl:
                 return self._cache
 
             out: list[tuple[int, int, int]] | None = None
@@ -194,7 +245,7 @@ class ScreenSampler:
                 try:
                     if self._gdi is None:
                         self._gdi = _Win32ScreenGrabber()
-                    out = self._gdi.grab_into(self._offsets)
+                    out = self._gdi.grab_into(self._offsets, zone=self.zone)
                 except Exception:
                     self._gdi_failed = True
                     if self._gdi is not None:
@@ -203,10 +254,32 @@ class ScreenSampler:
 
             if out is None:
                 from PIL import Image, ImageGrab
+
+                img = ImageGrab.grab()
+                sx, sy, sw, sh = _zone_bounds(img.width, img.height, self.zone)
+                if (sx, sy, sw, sh) != (0, 0, img.width, img.height):
+                    img = img.crop((sx, sy, sx + sw, sy + sh))
                 resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", Image.BILINEAR)
-                img = ImageGrab.grab().resize((36, 10), resample).convert("RGB")
+                img = img.resize((36, 10), resample).convert("RGB")
                 px = img.load()
                 out = [px[x, y] for x, y in self._coords]
+
+            boost = self.saturation_boost
+            if boost > 1.01:
+                out = [_boost_saturation(r, g, b, boost) for r, g, b in out]
+
+            sm = self.smoothing
+            if sm > 0.02 and len(self._cache) == len(out):
+                keep = sm
+                take = 1.0 - sm
+                out = [
+                    (
+                        int(round(prev[0] * keep + cur[0] * take)),
+                        int(round(prev[1] * keep + cur[1] * take)),
+                        int(round(prev[2] * keep + cur[2] * take)),
+                    )
+                    for prev, cur in zip(self._cache, out)
+                ]
 
             self._cache = out
             self._t = now
@@ -214,24 +287,25 @@ class ScreenSampler:
 
 
 class AudioReactive:
-    """System-audio loopback -> adaptive smoothed level/bass/mid/treble (local only)."""
+    """System-audio WASAPI loopback -> adaptive smoothed level/bass/mid/treble."""
 
     SAMPLE_RATE = 44100
-    BLOCK_FRAMES = 512   # ~11.6 ms update hop at 44.1 kHz
-    FFT_FRAMES = 1024    # 2x frequency resolution via sliding Hann window
+    BLOCK_FRAMES = 512
+    FFT_FRAMES = 1024
 
     def __init__(self, state: core.LightingState):
         self.state = state
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.device_name = ""
+        self.sensitivity: float = 1.15
+        self.smoothing: float = 0.30  # decay factor (higher = slower decay)
 
     @staticmethod
     def available() -> bool:
         try:
             import numpy  # noqa: F401
             import soundcard  # noqa: F401
-
             return True
         except Exception:
             return False
@@ -240,9 +314,14 @@ class AudioReactive:
     def running(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    @staticmethod
-    def _smooth(prev: float, target: float) -> float:
-        alpha = 0.72 if target > prev else 0.28  # snappy transient attack, smooth release
+    def configure(self, sensitivity: float | None = None, smoothing: float | None = None) -> None:
+        if sensitivity is not None:
+            self.sensitivity = max(0.3, min(2.8, float(sensitivity)))
+        if smoothing is not None:
+            self.smoothing = max(0.08, min(0.88, float(smoothing)))
+
+    def _smooth(self, prev: float, target: float) -> float:
+        alpha = 0.78 if target > prev else max(0.10, 1.0 - self.smoothing)
         return prev + alpha * (target - prev)
 
     def start(self):
@@ -253,7 +332,7 @@ class AudioReactive:
 
         speaker = sc.default_speaker()
         self.device_name = str(speaker.name)
-        mic = sc.get_microphone(id=self.device_name, include_loopback=True)
+        sc.get_microphone(id=self.device_name, include_loopback=True)
         self._stop.clear()
 
         window = np.hanning(self.FFT_FRAMES).astype(np.float32)
@@ -271,7 +350,6 @@ class AudioReactive:
         def run():
             ring = np.zeros(self.FFT_FRAMES, dtype=np.float32)
             lvl = bass = mid = treble = 0.0
-            # Decaying adaptive peak tracking for consistent punch across volume levels
             rms_peak = 0.08
             bass_peak = 18.0
             mid_peak = 12.0
@@ -306,15 +384,15 @@ class AudioReactive:
                             mid_peak = max(9.0, mid_peak * 0.994, raw_m)
                             treble_peak = max(5.5, treble_peak * 0.994, raw_t)
 
-                            nb = min(1.0, raw_b / bass_peak)
-                            nm = min(1.0, raw_m / mid_peak)
-                            nt = min(1.0, raw_t / treble_peak)
+                            sens = self.sensitivity
+                            nb = min(1.0, (raw_b / bass_peak) * sens)
+                            nm = min(1.0, (raw_m / mid_peak) * sens)
+                            nt = min(1.0, (raw_t / treble_peak) * sens)
 
-                            # Beat transient emphasis on kick/bass spikes over trailing baseline
                             bass_avg = bass_avg * 0.90 + nb * 0.10
                             beat_boost = max(0.0, (nb - bass_avg) * 1.6)
                             nb = min(1.0, nb + beat_boost * 0.45)
-                            nlvl = min(1.0, max(rms / rms_peak, nb * 0.85))
+                            nlvl = min(1.0, max((rms / rms_peak) * sens, nb * 0.85))
 
                             lvl = self._smooth(lvl, nlvl)
                             bass = self._smooth(bass, nb)

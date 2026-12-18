@@ -1,4 +1,4 @@
-"""Colour tokens, fonts and the Qt stylesheet for the Hydra 10 RGB GUI."""
+"""Premium matte-dark theme engine with dynamic RGB accent synchronization."""
 
 from __future__ import annotations
 
@@ -7,46 +7,81 @@ from string import Template
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication
 
-PALETTES: dict[str, dict[str, str]] = {
+BASE_PALETTES: dict[str, dict[str, str]] = {
     "dark": {
-        "bg": "#1B1B1D",
-        "panel": "#232326",
-        "panel2": "#2A2A2E",
-        "border": "#3A3A40",
-        "text": "#F4F4F5",
-        "muted": "#9A9AA5",
-        "accent": "#7C5CFC",
-        "accent_soft": "#C4B5FD",
-        "accent_text": "#FFFFFF",
-        "ok": "#4ADE80",
+        "bg": "#0F1115",
+        "sidebar": "#12151B",
+        "panel": "#181B22",
+        "panel2": "#1F242E",
+        "border": "#2A2F3A",
+        "text": "#F3F5F9",
+        "muted": "#8B94A7",
+        "ok": "#22C55E",
         "warn": "#F59E0B",
-        "danger": "#F87171",
-        "input": "#1F1F22",
-        "hover": "#303036",
-        "selection": "#3A2F66",
-        "glow": "#7C5CFC",
+        "danger": "#EF4444",
+        "input": "#12151B",
+        "hover": "#252B37",
         "shadow": "#000000",
     },
     "light": {
-        "bg": "#FFFFFF",
-        "panel": "#F7F7F9",
-        "panel2": "#FFFFFF",
-        "border": "#E5E5EA",
-        "text": "#1B1B1D",
-        "muted": "#6B6B76",
-        "accent": "#6D4AFF",
-        "accent_soft": "#B79CFF",
-        "accent_text": "#FFFFFF",
+        "bg": "#F4F6FA",
+        "sidebar": "#EAEFF7",
+        "panel": "#FFFFFF",
+        "panel2": "#F8FAFC",
+        "border": "#DCE2EC",
+        "text": "#111827",
+        "muted": "#64748B",
         "ok": "#16A34A",
         "warn": "#D97706",
         "danger": "#DC2626",
         "input": "#FFFFFF",
-        "hover": "#EFEFF3",
-        "selection": "#EDE9FE",
-        "glow": "#6D4AFF",
-        "shadow": "#B4B4C0",
+        "hover": "#E8EEF7",
+        "shadow": "#94A3B8",
     },
 }
+
+
+def _mix_hex(a_hex: str, b_hex: str, t: float) -> str:
+    a = QColor(a_hex)
+    b = QColor(b_hex)
+    r = int(round(a.red() + (b.red() - a.red()) * t))
+    g = int(round(a.green() + (b.green() - a.green()) * t))
+    bl = int(round(a.blue() + (b.blue() - a.blue()) * t))
+    return QColor(r, g, bl).name()
+
+
+def _sanitize_accent(hex_color: str, fallback: str = "#22d3ee") -> QColor:
+    c = QColor(hex_color)
+    if not c.isValid():
+        return QColor(fallback)
+    h, s, v, _ = c.getHsv()
+    # Prevent pitch-black / ultra-dark colors from breaking UI button contrast
+    if v < 95:
+        if s < 25:
+            return QColor(fallback)
+        c = QColor.fromHsv(max(0, h), max(80, s), 195)
+    return c
+
+
+def palette(name: str = "dark", accent_hex: str = "#22d3ee") -> dict[str, str]:
+    base = dict(BASE_PALETTES.get(name, BASE_PALETTES["dark"]))
+    ac = _sanitize_accent(accent_hex)
+    accent = ac.name()
+    lum = (0.2126 * ac.red() + 0.7152 * ac.green() + 0.0722 * ac.blue()) / 255.0
+    accent_text = "#0B0E14" if lum > 0.56 else "#FFFFFF"
+    accent_soft = _mix_hex(accent, "#FFFFFF" if name == "dark" else "#000000", 0.22)
+    selection = _mix_hex(base["panel2"], accent, 0.22 if name == "dark" else 0.16)
+    base.update(
+        {
+            "accent": accent,
+            "accent_soft": accent_soft,
+            "accent_text": accent_text,
+            "selection": selection,
+            "glow": accent,
+        }
+    )
+    return base
+
 
 _QSS = Template(
     """
@@ -61,30 +96,81 @@ QWidget {
 }
 QMainWindow, QDialog { background: $bg; }
 QLabel { background: transparent; }
+
+#Sidebar {
+    background: $sidebar;
+    border-right: 1px solid $border;
+}
 #TopBar {
     background: $bg;
     border-bottom: 1px solid $border;
 }
 #StatusStrip {
-    background: $bg;
+    background: $sidebar;
     border-top: 1px solid $border;
 }
 #Card {
     background: $panel;
     border: 1px solid $border;
+    border-radius: 12px;
+}
+#HeroCard {
+    background: $panel;
+    border: 1px solid $border;
+    border-radius: 14px;
+}
+#SubCard {
+    background: $panel2;
+    border: 1px solid $border;
     border-radius: 10px;
 }
-#Card QLabel { background: transparent; }
+#Card QLabel, #HeroCard QLabel, #SubCard QLabel { background: transparent; }
+
 #Muted { color: $muted; }
 #Faint { color: $muted; font-size: 11px; }
-#SectionTitle { font-size: 13px; font-weight: 600; }
-#PageTitle { font-size: 20px; font-weight: 700; }
-#DeviceName { font-size: 13px; font-weight: 600; }
+#SectionTitle { font-size: 13px; font-weight: 700; letter-spacing: 0.2px; }
+#PageTitle { font-size: 20px; font-weight: 700; letter-spacing: -0.2px; }
+#DeviceName { font-size: 14px; font-weight: 700; }
+#KpiValue { font-size: 18px; font-weight: 700; color: $text; }
 #Mono { font-family: "Cascadia Mono", "Consolas", monospace; font-size: 11px; color: $muted; }
+
 #Banner {
     background: $panel;
     border: 1px solid $warn;
-    border-radius: 8px;
+    border-radius: 10px;
+}
+#BannerDanger {
+    background: $panel;
+    border: 1px solid $danger;
+    border-radius: 10px;
+}
+
+#BadgeConnected {
+    background: $selection;
+    color: $ok;
+    border: 1px solid $ok;
+    border-radius: 11px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+#BadgeDisconnected {
+    background: $panel2;
+    color: $danger;
+    border: 1px solid $danger;
+    border-radius: 11px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+#BadgeNeutral {
+    background: $panel2;
+    color: $muted;
+    border: 1px solid $border;
+    border-radius: 11px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
 }
 
 QPushButton {
@@ -92,9 +178,10 @@ QPushButton {
     color: $text;
     border: 1px solid $border;
     border-radius: 8px;
-    padding: 7px 12px;
+    padding: 7px 13px;
+    font-weight: 500;
 }
-QPushButton:hover { background: $hover; }
+QPushButton:hover { background: $hover; border-color: $muted; }
 QPushButton:pressed { background: $selection; }
 QPushButton:disabled { color: $muted; background: $panel; border-color: $border; }
 
@@ -102,11 +189,19 @@ QPushButton[role="primary"] {
     background: $accent;
     color: $accent_text;
     border: 1px solid $accent;
-    font-weight: 600;
-    padding: 9px 16px;
+    font-weight: 700;
+    padding: 8px 16px;
 }
 QPushButton[role="primary"]:hover { background: $accent_soft; border-color: $accent_soft; }
 QPushButton[role="primary"]:disabled { background: $panel2; color: $muted; border-color: $border; }
+
+QPushButton[role="danger"] {
+    background: transparent;
+    color: $danger;
+    border: 1px solid $danger;
+    font-weight: 600;
+}
+QPushButton[role="danger"]:hover { background: $panel2; }
 
 QPushButton[role="ghost"] {
     background: transparent;
@@ -114,12 +209,34 @@ QPushButton[role="ghost"] {
 }
 QPushButton[role="ghost"]:hover { background: $hover; }
 
-QPushButton[role="pill"] {
+QPushButton[role="nav"] {
+    text-align: left;
     background: transparent;
-    color: $muted;
     border: 1px solid transparent;
-    border-radius: 16px;
-    padding: 7px 18px;
+    border-left: 3px solid transparent;
+    border-radius: 8px;
+    padding: 9px 12px;
+    color: $muted;
+    font-weight: 600;
+    font-size: 12px;
+}
+QPushButton[role="nav"]:hover {
+    background: $hover;
+    color: $text;
+}
+QPushButton[role="nav"]:checked {
+    background: $selection;
+    color: $text;
+    border-color: $border;
+    border-left: 3px solid $accent;
+}
+
+QPushButton[role="pill"] {
+    background: $panel2;
+    color: $muted;
+    border: 1px solid $border;
+    border-radius: 15px;
+    padding: 6px 14px;
     font-weight: 600;
 }
 QPushButton[role="pill"]:hover { background: $hover; color: $text; }
@@ -128,34 +245,33 @@ QPushButton[role="pill"]:checked {
     color: $accent_text;
     border-color: $accent;
 }
-QPushButton[role="pill"]:disabled { color: $muted; background: transparent; }
 
 QPushButton[role="subtab"] {
     background: transparent;
     color: $muted;
     border: 1px solid transparent;
     border-radius: 8px;
-    padding: 5px 11px;
+    padding: 5px 12px;
     font-weight: 600;
     font-size: 11px;
 }
 QPushButton[role="subtab"]:hover { background: $hover; color: $text; }
-QPushButton[role="subtab"]:checked { background: $selection; color: $text; border-color: $border; }
+QPushButton[role="subtab"]:checked { background: $selection; color: $text; border-color: $accent; }
 
 QPushButton[role="mode"] {
     text-align: left;
     background: $panel2;
     border: 1px solid $border;
-    border-radius: 8px;
-    padding: 7px 10px;
+    border-radius: 9px;
+    padding: 8px 11px;
     font-size: 11px;
-}
-QPushButton[role="mode"]:hover { background: $hover; }
-QPushButton[role="mode"]:checked {
-    background: $accent;
-    color: $accent_text;
-    border-color: $accent;
     font-weight: 600;
+}
+QPushButton[role="mode"]:hover { background: $hover; border-color: $muted; }
+QPushButton[role="mode"]:checked {
+    background: $selection;
+    color: $text;
+    border: 1px solid $accent;
 }
 
 QPushButton[role="swatch"] {
@@ -174,28 +290,20 @@ QPushButton[role="icon"] {
 }
 QPushButton[role="icon"]:hover { background: $hover; border-color: $border; }
 
-QPushButton[role="nav"] {
-    text-align: left;
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    padding: 8px 10px;
-    color: $muted;
-    font-weight: 600;
-}
-QPushButton[role="nav"]:hover { background: $hover; color: $text; }
-QPushButton[role="nav"]:checked { background: $selection; color: $text; border-color: $border; }
-
-QLineEdit, QSpinBox, QComboBox {
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
     background: $input;
     color: $text;
     border: 1px solid $border;
-    border-radius: 7px;
-    padding: 5px 8px;
+    border-radius: 8px;
+    padding: 6px 9px;
     selection-background-color: $accent;
+    selection-color: $accent_text;
 }
-QSpinBox { padding-right: 18px; }
-QComboBox::drop-down { border: none; width: 20px; }
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus {
+    border-color: $accent;
+}
+QSpinBox, QDoubleSpinBox { padding-right: 14px; }
+QComboBox::drop-down { border: none; width: 22px; }
 QComboBox QAbstractItemView {
     background: $panel;
     border: 1px solid $border;
@@ -203,9 +311,10 @@ QComboBox QAbstractItemView {
     selection-color: $accent_text;
     padding: 4px;
 }
-QCheckBox { background: transparent; spacing: 7px; }
+
+QCheckBox { background: transparent; spacing: 8px; }
 QCheckBox::indicator {
-    width: 15px; height: 15px;
+    width: 16px; height: 16px;
     border: 1px solid $border;
     border-radius: 4px;
     background: $input;
@@ -213,47 +322,54 @@ QCheckBox::indicator {
 QCheckBox::indicator:checked { background: $accent; border-color: $accent; }
 
 QSlider::groove:horizontal {
-    height: 4px;
+    height: 5px;
     background: $border;
     border-radius: 2px;
 }
 QSlider::sub-page:horizontal { background: $accent; border-radius: 2px; }
 QSlider::handle:horizontal {
-    width: 14px;
+    width: 15px;
+    height: 15px;
     margin: -5px 0;
     border-radius: 7px;
     background: $text;
     border: 2px solid $accent;
 }
 QSlider::handle:horizontal:hover { background: $accent_soft; }
-QSlider::groove:vertical { width: 4px; background: $border; border-radius: 2px; }
-QSlider::add-page:vertical { background: $accent; border-radius: 2px; }
-QSlider::handle:vertical { height: 14px; margin: 0 -5px; border-radius: 7px; background: $text; border: 2px solid $accent; }
 
-QListWidget {
+QListWidget, QTableWidget {
     background: $input;
     border: 1px solid $border;
-    border-radius: 8px;
-    padding: 3px;
+    border-radius: 9px;
+    padding: 4px;
+    gridline-color: $border;
 }
-QListWidget::item { padding: 7px 8px; border-radius: 6px; }
+QListWidget::item { padding: 8px 10px; border-radius: 6px; }
 QListWidget::item:hover { background: $hover; }
-QListWidget::item:selected { background: $selection; color: $text; }
+QListWidget::item:selected { background: $selection; color: $text; border-left: 2px solid $accent; }
+QHeaderView::section {
+    background: $panel2;
+    color: $muted;
+    border: none;
+    border-bottom: 1px solid $border;
+    padding: 6px 8px;
+    font-weight: 600;
+}
 
 QMenu {
     background: $panel;
     border: 1px solid $border;
-    border-radius: 8px;
+    border-radius: 9px;
     padding: 5px;
 }
-QMenu::item { padding: 6px 22px 6px 12px; border-radius: 5px; }
+QMenu::item { padding: 6px 22px 6px 12px; border-radius: 6px; }
 QMenu::item:selected { background: $accent; color: $accent_text; }
 
 QProgressBar {
     background: $input;
-    border: none;
-    border-radius: 4px;
-    height: 8px;
+    border: 1px solid $border;
+    border-radius: 5px;
+    height: 9px;
     text-align: center;
     color: transparent;
 }
@@ -261,37 +377,33 @@ QProgressBar::chunk { background: $accent; border-radius: 4px; }
 
 QScrollArea { background: transparent; border: none; }
 QScrollArea > QWidget > QWidget { background: transparent; }
-QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QScrollBar::handle:vertical { background: $border; min-height: 24px; border-radius: 5px; }
+QScrollBar:vertical { background: transparent; width: 9px; margin: 2px; }
+QScrollBar::handle:vertical { background: $border; min-height: 24px; border-radius: 4px; }
 QScrollBar::handle:vertical:hover { background: $muted; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
-QScrollBar::handle:horizontal { background: $border; min-width: 24px; border-radius: 5px; }
+QScrollBar:horizontal { background: transparent; height: 9px; margin: 2px; }
+QScrollBar::handle:horizontal { background: $border; min-width: 24px; border-radius: 4px; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 
 QToolTip {
     background: $panel;
     color: $text;
     border: 1px solid $border;
-    border-radius: 6px;
-    padding: 5px 7px;
+    border-radius: 7px;
+    padding: 5px 8px;
 }
 """
 )
 
 
-def palette(name: str) -> dict[str, str]:
-    return PALETTES.get(name, PALETTES["dark"])
+def stylesheet(name: str = "dark", accent_hex: str = "#22d3ee") -> str:
+    return _QSS.substitute(palette(name, accent_hex))
 
 
-def stylesheet(name: str) -> str:
-    return _QSS.substitute(palette(name))
-
-
-def apply_theme(app: QApplication, name: str) -> dict[str, str]:
-    """Apply the stylesheet and a matching Qt palette. Returns the token dict."""
-    p = palette(name)
-    app.setStyleSheet(stylesheet(name))
+def apply_theme(app: QApplication, name: str = "dark", accent_hex: str = "#22d3ee") -> dict[str, str]:
+    """Apply the stylesheet and matching Qt palette. Returns the token dict."""
+    p = palette(name, accent_hex)
+    app.setStyleSheet(_QSS.substitute(p))
 
     qp = QPalette()
     qp.setColor(QPalette.Window, QColor(p["bg"]))

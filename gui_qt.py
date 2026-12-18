@@ -1,4 +1,4 @@
-"""PySide6 entry point for Portronics Hydra 10 RGB."""
+"""PySide6 entry point for Portronics Hydra 10 RGB Studio."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from hydra_ui.main_window import MainWindow, load_app_icon
 from hydra_ui.theme import app_font
 
 SINGLE_INSTANCE_KEY = "PortronicsHydra10RGB_SingleInstance_v1"
+WINDOWS_APP_USER_MODEL_ID = "portronics.hydra10.rgb.controller"
 
 
 def _set_windows_app_id() -> None:
@@ -19,7 +20,7 @@ def _set_windows_app_id() -> None:
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "portronics.hydra10.rgb.controller"
+                WINDOWS_APP_USER_MODEL_ID
             )
         except Exception:
             pass
@@ -61,6 +62,8 @@ def _start_instance_server(app: QApplication, window: MainWindow, server_name: s
 
 def main() -> int:
     _set_windows_app_id()
+    start_minimized = "--minimized" in sys.argv[1:]
+
     app = QApplication(sys.argv)
     app.setApplicationName("Portronics Hydra 10 RGB")
     app.setOrganizationName("Portronics Hydra 10")
@@ -78,9 +81,10 @@ def main() -> int:
     if QSystemTrayIcon.isSystemTrayAvailable():
         app.setQuitOnLastWindowClosed(False)
 
-    window = MainWindow()
+    window = MainWindow(start_minimized=start_minimized)
     _server = _start_instance_server(app, window, SINGLE_INSTANCE_KEY)
-    window.show()
+    if not (window._start_minimized and QSystemTrayIcon.isSystemTrayAvailable()):
+        window.show()
     return app.exec()
 
 

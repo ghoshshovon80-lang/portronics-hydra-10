@@ -1,468 +1,296 @@
-"""Settings page: connection, configuration files and safety notes."""
+"""Settings & Updates page: hardware tuning, UI customization, startup, updates & safety."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
-    QButtonGroup,
+    QColorDialog,
     QComboBox,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
-    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from backend import rgb_controller as core
-from hydra_ui import profiles
+from hydra_ui import config
 from hydra_ui.hotkeys import HOTKEY_MODES
+from hydra_ui.updater import UpdateCheckerThread
+from hydra_ui.widgets.toggle_switch import ToggleSwitch
 
-VERSION = "2.0"
 
-
-def _card(title: str | None = None) -> tuple[QFrame, QVBoxLayout]:
+def _card(title: str) -> tuple[QFrame, QVBoxLayout]:
     card = QFrame()
     card.setObjectName("Card")
     lay = QVBoxLayout(card)
-    lay.setContentsMargins(18, 16, 18, 16)
-    lay.setSpacing(9)
-    if title:
-        lbl = QLabel(title)
-        lbl.setObjectName("SectionTitle")
-        lay.addWidget(lbl)
+    lay.setContentsMargins(16, 14, 16, 14)
+    lay.setSpacing(10)
+    lbl = QLabel(title)
+    lbl.setObjectName("SectionTitle")
+    lay.addWidget(lbl)
     return card, lay
 
 
 class SettingsPage(QWidget):
     reconnectRequested = Signal()
-    startRequested = Signal()
-    stopRequested = Signal()
     rateChanged = Signal(str)
     wiredOrderChanged = Signal(str)
     disconnectHotkeyChanged = Signal(str)
+    themeChanged = Signal(str)
+    accentSyncChanged = Signal(bool, str)
+    startupChanged = Signal(bool, bool)     # start_with_windows, launch_minimized
+    autoStartRgbChanged = Signal(bool)
+    settingsImported = Signal(dict)
 
-    def __init__(self, state: core.LightingState, lighting, parent=None):
+    def __init__(self, state: core.LightingState, cfg: config.AppSettings, parent=None):
         super().__init__(parent)
         self.state = state
-        self.lighting = lighting
+        self.cfg = cfg
+        self._syncing = False
+        self._tokens: dict[str, str] = {}
+        self._update_thread: UpdateCheckerThread | None = None
+        self._latest_release_url = f"https://github.com/{config.GITHUB_REPO}/releases"
         self._build_ui()
-        self.refresh_profiles()
+        self.apply_config(cfg)
 
-    # ------------------------------------------------------------------
     def _build_ui(self):
-        root = QHBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(16)
-
-        side = QFrame()
-        side.setObjectName("Card")
-        side.setFixedWidth(220)
-        side_lay = QVBoxLayout(side)
-        side_lay.setContentsMargins(10, 14, 10, 14)
-        side_lay.setSpacing(4)
-
-        title = QLabel("Settings")
-        title.setObjectName("PageTitle")
-        side_lay.addWidget(title)
-        side_lay.addSpacing(8)
-
-        self.nav = QButtonGroup(self)
-        self.nav.setExclusive(True)
-        for i, label in enumerate(("Keyboard && Connection", "Configuration Files", "Safety && About")):
-            btn = QPushButton(label)
-            btn.setCheckable(True)
-            btn.setProperty("role", "nav")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.clicked.connect(lambda _c=False, idx=i: self.show_section(idx))
-            self.nav.addButton(btn)
-            side_lay.addWidget(btn)
-            if i == 0:
-                btn.setChecked(True)
-        side_lay.addStretch(1)
-        hint = QLabel("Hydra 10 RGB\nCommand 0x88 only")
-        hint.setObjectName("Faint")
-        side_lay.addWidget(hint)
-        root.addWidget(side)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        root.addWidget(scroll, 1)
+        outer.addWidget(scroll, 1)
 
         content = QWidget()
         scroll.setWidget(content)
-        self.stack = QStackedWidget()
-        lay = QVBoxLayout(content)
-        lay.setContentsMargins(0, 0, 6, 0)
-        lay.addWidget(self.stack)
+        root = QVBoxLayout(content)
+        root.setContentsMargins(2, 2, 10, 8)
+        root.setSpacing(12)
 
-        self.stack.addWidget(self._build_connection())
-        self.stack.addWidget(self._build_profiles())
-        self.stack.addWidget(self._build_safety())
+        head = QHBoxLayout()
+        tbox = QVBoxLayout()
+        tbox.setSpacing(1)
+        title = QLabel("Settings & Updates")
+        title.setObjectName("PageTitle")
+        sub = QLabel("Hardware transport tuning, UI customization, Windows startup & GitHub updates")
+        sub.setObjectName("Muted")
+        tbox.addWidget(title)
+        tbox.addWidget(sub)
+        head.addLayout(tbox)
+        head.addStretch(1)
+        root.addLayout(head)
 
-    def show_section(self, index: int):
-        self.stack.setCurrentIndex(index)
-        buttons = self.nav.buttons()
-        if 0 <= index < len(buttons):
-            buttons[index].setChecked(True)
+        cols = QHBoxLayout()
+        cols.setSpacing(12)
+        cols.addLayout(self._build_left_col(), 1)
+        cols.addLayout(self._build_right_col(), 1)
+        root.addLayout(cols)
+        root.addStretch(1)
 
-    # ------------------------------------------------------------------
-    # Connection
-    # ------------------------------------------------------------------
-    def _build_connection(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(12)
+    def _build_left_col(self) -> QVBoxLayout:
+        col = QVBoxLayout()
+        col.setSpacing(12)
 
-        card, inner = _card("Keyboard & connection")
-        self.conn_status = QLabel("Looking for the receiver…")
+        # Hardware & Connection
+        card, inner = _card("Hardware & HID Transport")
+        self.conn_status = QLabel("Looking for Hydra 10…")
         self.conn_status.setObjectName("Muted")
+        self.conn_status.setWordWrap(True)
         inner.addWidget(self.conn_status)
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(18)
-        grid.setVerticalSpacing(6)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(5)
         self.conn_device = self._grid_value(grid, 0, "Device", "—")
         self.conn_receiver = self._grid_value(grid, 1, "Mode / VID:PID", "Wired 258A:010C / 2.4G 3554:FA09")
-        self.conn_report = self._grid_value(grid, 2, "RGB channel", "checking…")
+        self.conn_report = self._grid_value(grid, 2, "HID Report", "checking…")
         inner.addLayout(grid)
 
-        rate_row = QHBoxLayout()
-        rate_row.addWidget(QLabel("Streaming rate"))
+        r_rate = QHBoxLayout()
+        r_rate.addWidget(QLabel("Streaming Pacing"))
         self.rate_combo = QComboBox()
-        self.rate_combo.addItem("Safe — 30 FPS wired / 60 chunks/s 2.4 GHz", "safe")
-        self.rate_combo.addItem("Fast — 45 FPS wired (stable USB) / 64 chunks/s 2.4 GHz", "fast")
+        self.rate_combo.setMinimumWidth(250)
+        self.rate_combo.addItem("Safe (30 FPS Wired / 60 c/s 2.4G)", "safe")
+        self.rate_combo.addItem("Fast (45 FPS Wired / 64 c/s 2.4G)", "fast")
         self.rate_combo.currentIndexChanged.connect(
-            lambda _i: self.rateChanged.emit(str(self.rate_combo.currentData()))
+            lambda _i: (not self._syncing) and self.rateChanged.emit(str(self.rate_combo.currentData()))
         )
-        rate_row.addWidget(self.rate_combo)
-        rate_row.addStretch(1)
-        inner.addLayout(rate_row)
+        r_rate.addWidget(self.rate_combo, 1)
+        inner.addLayout(r_rate)
 
-        order_row = QHBoxLayout()
-        order_row.addWidget(QLabel("Wired colour order"))
+        r_ord = QHBoxLayout()
+        r_ord.addWidget(QLabel("Wired Color Order"))
         self.wired_order = QComboBox()
-        self.wired_order.addItem("RGB (standard)", "RGB")
-        self.wired_order.addItem("GRB (alternate controller variant)", "GRB")
+        self.wired_order.setMinimumWidth(250)
+        self.wired_order.addItem("RGB (Standard)", "RGB")
+        self.wired_order.addItem("GRB (Alternate Controller)", "GRB")
         self.wired_order.currentIndexChanged.connect(
-            lambda _i: self.wiredOrderChanged.emit(str(self.wired_order.currentData()))
+            lambda _i: (not self._syncing) and self.wiredOrderChanged.emit(str(self.wired_order.currentData()))
         )
-        order_row.addWidget(self.wired_order)
-        order_row.addStretch(1)
-        inner.addLayout(order_row)
+        r_ord.addWidget(self.wired_order, 1)
+        inner.addLayout(r_ord)
 
-        hotkey_row = QHBoxLayout()
-        hotkey_row.addWidget(QLabel("RGB disconnect shortcut"))
+        r_hk = QHBoxLayout()
+        r_hk.addWidget(QLabel("RGB Release Shortcut"))
         self.hotkey_combo = QComboBox()
+        self.hotkey_combo.setMinimumWidth(250)
         for key, label in HOTKEY_MODES:
             self.hotkey_combo.addItem(label, key)
         self.hotkey_combo.currentIndexChanged.connect(
-            lambda _i: self.disconnectHotkeyChanged.emit(str(self.hotkey_combo.currentData()))
+            lambda _i: (not self._syncing) and self.disconnectHotkeyChanged.emit(str(self.hotkey_combo.currentData()))
         )
-        hotkey_row.addWidget(self.hotkey_combo)
-        hotkey_row.addStretch(1)
-        inner.addLayout(hotkey_row)
+        r_hk.addWidget(self.hotkey_combo, 1)
+        inner.addLayout(r_hk)
 
-        self.rate_hint = QLabel(
-            "USB Wired (258A:010C) streams full-board frames at 30 or 45 FPS with automatic "
-            "HidD_SetFeature recovery. Fn + Esc stops only software RGB while keeping typing active."
-        )
-        self.rate_hint.setObjectName("Faint")
-        self.rate_hint.setWordWrap(True)
-        inner.addWidget(self.rate_hint)
-
-        row = QHBoxLayout()
-        self.reconnect_btn = QPushButton("Reconnect")
+        btn_row = QHBoxLayout()
+        self.reconnect_btn = QPushButton("Rescan / Reconnect HID")
+        self.reconnect_btn.setProperty("role", "primary")
         self.reconnect_btn.clicked.connect(self.reconnectRequested)
-        row.addWidget(self.reconnect_btn)
+        btn_row.addWidget(self.reconnect_btn)
+        btn_row.addStretch(1)
+        inner.addLayout(btn_row)
+        col.addWidget(card)
 
-        self.start_btn = QPushButton("Start software control")
-        self.start_btn.setProperty("role", "primary")
-        self.start_btn.clicked.connect(self.startRequested)
-        row.addWidget(self.start_btn)
-
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self.stopRequested)
-        row.addWidget(self.stop_btn)
-        row.addStretch(1)
-        inner.addLayout(row)
-        lay.addWidget(card)
-
-        diag, dlay = _card("Receiver diagnostics")
+        # Diagnostics
+        diag, dlay = _card("Stream Diagnostics")
         dgrid = QGridLayout()
-        dgrid.setHorizontalSpacing(18)
-        dgrid.setVerticalSpacing(6)
-        self.stat_frames = self._grid_value(dgrid, 0, "Frames sent", "0")
-        self.stat_chunks = self._grid_value(dgrid, 1, "Chunks sent", "0")
+        dgrid.setHorizontalSpacing(14)
+        dgrid.setVerticalSpacing(5)
+        self.stat_frames = self._grid_value(dgrid, 0, "Frames Sent", "0")
+        self.stat_chunks = self._grid_value(dgrid, 1, "Packets Sent", "0")
         self.stat_fps = self._grid_value(dgrid, 2, "Measured FPS", "—")
-        self.stat_error = self._grid_value(dgrid, 3, "Last error", "none")
+        self.stat_error = self._grid_value(dgrid, 3, "Last Error", "none")
         dlay.addLayout(dgrid)
+        col.addWidget(diag)
 
-        note = QLabel(
-            "USB Wired streams at 30–60 FPS; 2.4 GHz full-board animation is "
-            "limited to ~8–10 FPS. Switching between wired USB and the 2.4 GHz "
-            "dongle auto-reconnects seamlessly."
+        # Safety card
+        safety, slay = _card("Protocol Safety Model")
+        s_txt = QLabel(
+            "Transient live-stream only: cmd 0x08 on 520-byte feature report 0x06 (USB Wired 258A:010C) "
+            "and cmd 0x88 on 19-byte output report 0x13 (2.4 GHz 3554:FA09). Non-volatile flash command 0x04 "
+            "is never implemented or sent. Stopping control returns lighting to onboard firmware within ~1 second."
         )
-        note.setObjectName("Muted")
-        note.setWordWrap(True)
-        dlay.addWidget(note)
-        lay.addWidget(diag)
+        s_txt.setObjectName("Muted")
+        s_txt.setWordWrap(True)
+        slay.addWidget(s_txt)
+        col.addWidget(safety)
+        return col
 
-        safety, slay = _card("Control")
-        slay.addWidget(self._muted(
-            "Preview runs without hardware. Nothing is transmitted until you "
-            "accept the confirmation dialog. Stop returns the keyboard to its "
-            "firmware lighting."
-        ))
-        lay.addWidget(safety)
-        lay.addStretch(1)
-        return page
+    def _build_right_col(self) -> QVBoxLayout:
+        col = QVBoxLayout()
+        col.setSpacing(12)
 
-    # ------------------------------------------------------------------
-    # Profiles
-    # ------------------------------------------------------------------
-    def _build_profiles(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(12)
+        # Appearance & Startup
+        ui_card, ul = _card("Appearance & Windows Startup")
 
-        card, inner = _card("Configuration files")
-        inner.addWidget(self._muted(
-            "Profiles use the existing JSON schema: effect, colour, brightness, "
-            "speed and per-key colours. They are stored in profiles/ next to the app."
-        ))
-
-        tools = QHBoxLayout()
-        new_btn = QPushButton("+ New file")
-        new_btn.clicked.connect(self._new_profile)
-        tools.addWidget(new_btn)
-        imp_btn = QPushButton("Import")
-        imp_btn.clicked.connect(self._import_profile)
-        tools.addWidget(imp_btn)
-        folder_btn = QPushButton("Open folder")
-        folder_btn.setProperty("role", "ghost")
-        folder_btn.clicked.connect(self._open_folder)
-        tools.addWidget(folder_btn)
-        tools.addStretch(1)
-        inner.addLayout(tools)
-
-        self.profile_list = QListWidget()
-        self.profile_list.setMinimumHeight(220)
-        self.profile_list.itemDoubleClicked.connect(lambda _i: self._load_profile())
-        self.profile_list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.profile_list.customContextMenuRequested.connect(self._profile_menu)
-        inner.addWidget(self.profile_list)
-
-        actions = QHBoxLayout()
-        load_btn = QPushButton("Load")
-        load_btn.setProperty("role", "primary")
-        load_btn.clicked.connect(self._load_profile)
-        actions.addWidget(load_btn)
-        for label, slot in (
-            ("Rename", self._rename_profile),
-            ("Export", self._export_profile),
-            ("Delete", self._delete_profile),
-        ):
-            btn = QPushButton(label)
-            btn.clicked.connect(slot)
-            actions.addWidget(btn)
-        actions.addStretch(1)
-        inner.addLayout(actions)
-
-        self.profile_status = QLabel("")
-        self.profile_status.setObjectName("Mono")
-        inner.addWidget(self.profile_status)
-        lay.addWidget(card)
-        lay.addStretch(1)
-        return page
-
-    def refresh_profiles(self):
-        selected = self._selected_name()
-        self.profile_list.clear()
-        for name in profiles.profile_names():
-            QListWidgetItem(name, self.profile_list)
-        if selected:
-            self._select_name(selected)
-        if self.profile_list.count() == 0:
-            self.profile_status.setText("No saved profiles yet.")
-        else:
-            self.profile_status.setText(f"{self.profile_list.count()} profile(s) · {profiles.PROFILE_DIR}")
-
-    def _selected_name(self) -> str | None:
-        item = self.profile_list.currentItem() if hasattr(self, "profile_list") else None
-        return item.text() if item else None
-
-    def _select_name(self, name: str):
-        for i in range(self.profile_list.count()):
-            if self.profile_list.item(i).text() == name:
-                self.profile_list.setCurrentRow(i)
-                return
-
-    def _new_profile(self):
-        name, ok = QInputDialog.getText(self, "New profile", "Profile name:")
-        if not ok or not name.strip():
-            return
-        try:
-            saved = profiles.save_state(name, self.state)
-        except Exception as exc:
-            QMessageBox.warning(self, "Could not save", str(exc))
-            return
-        self.refresh_profiles()
-        self._select_name(saved)
-        self.profile_status.setText(f"Saved profile: {saved}")
-
-    def _load_profile(self):
-        name = self._selected_name()
-        if not name:
-            return
-        try:
-            data = profiles.load_data(name)
-            profiles.apply_data(data, self.state)
-            self.lighting.apply_state_to_ui()
-        except Exception as exc:
-            QMessageBox.warning(self, "Could not load", str(exc))
-            return
-        self.profile_status.setText(f"Loaded profile: {name}")
-
-    def _rename_profile(self):
-        name = self._selected_name()
-        if not name:
-            return
-        new, ok = QInputDialog.getText(self, "Rename profile", "New name:", text=name)
-        if not ok or not new.strip() or new == name:
-            return
-        try:
-            renamed = profiles.rename(name, new)
-        except Exception as exc:
-            QMessageBox.warning(self, "Could not rename", str(exc))
-            return
-        self.refresh_profiles()
-        self._select_name(renamed)
-
-    def _delete_profile(self):
-        name = self._selected_name()
-        if not name:
-            return
-        if QMessageBox.question(self, "Delete profile", f"Delete “{name}”?") != QMessageBox.Yes:
-            return
-        profiles.delete(name)
-        self.refresh_profiles()
-        self.profile_status.setText(f"Deleted profile: {name}")
-
-    def _export_profile(self):
-        name = self._selected_name()
-        if not name:
-            return
-        dest, _ = QFileDialog.getSaveFileName(
-            self, "Export profile", f"{name}.json", "JSON profile (*.json)"
+        r_th = QHBoxLayout()
+        r_th.addWidget(QLabel("UI Theme"))
+        r_th.addStretch(1)
+        self.theme_combo = QComboBox()
+        self.theme_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.theme_combo.setMinimumContentsLength(14)
+        self.theme_combo.addItem("Deep Matte Dark (#0F1115)", "dark")
+        self.theme_combo.addItem("Clean Studio Light", "light")
+        self.theme_combo.currentIndexChanged.connect(
+            lambda _i: (not self._syncing) and self.themeChanged.emit(str(self.theme_combo.currentData()))
         )
-        if not dest:
-            return
-        try:
-            profiles.export(name, dest)
-        except Exception as exc:
-            QMessageBox.warning(self, "Could not export", str(exc))
-            return
-        self.profile_status.setText(f"Exported to {dest}")
+        r_th.addWidget(self.theme_combo, 1)
+        ul.addLayout(r_th)
 
-    def _import_profile(self):
-        src, _ = QFileDialog.getOpenFileName(
-            self, "Import profile", "", "JSON profile (*.json)"
+        r_sync = QHBoxLayout()
+        r_sync.addWidget(QLabel("Sync UI Accent with Keyboard RGB"))
+        r_sync.addStretch(1)
+        self.accent_sync_toggle = ToggleSwitch(checked=True)
+        self.accent_sync_toggle.toggled.connect(self._emit_accent)
+        r_sync.addWidget(self.accent_sync_toggle)
+        ul.addLayout(r_sync)
+
+        r_acc = QHBoxLayout()
+        r_acc.addWidget(QLabel("Custom / Fallback Accent Color"))
+        r_acc.addStretch(1)
+        self.accent_btn = QPushButton()
+        self.accent_btn.setProperty("role", "swatch")
+        self.accent_btn.setFixedSize(64, 24)
+        self.accent_btn.setCursor(Qt.PointingHandCursor)
+        self.accent_btn.clicked.connect(self._pick_accent)
+        r_acc.addWidget(self.accent_btn)
+        ul.addLayout(r_acc)
+
+        r_win = QHBoxLayout()
+        r_win.addWidget(QLabel("Start with Windows"))
+        r_win.addStretch(1)
+        self.startup_toggle = ToggleSwitch(checked=False)
+        self.startup_toggle.toggled.connect(self._emit_startup)
+        r_win.addWidget(self.startup_toggle)
+        ul.addLayout(r_win)
+
+        r_min = QHBoxLayout()
+        r_min.addWidget(QLabel("Launch Minimized to System Tray"))
+        r_min.addStretch(1)
+        self.minimized_toggle = ToggleSwitch(checked=False)
+        self.minimized_toggle.toggled.connect(self._emit_startup)
+        r_min.addWidget(self.minimized_toggle)
+        ul.addLayout(r_min)
+
+        r_auto = QHBoxLayout()
+        r_auto.addWidget(QLabel("Auto-Start Software RGB on Launch"))
+        r_auto.addStretch(1)
+        self.autostart_rgb_toggle = ToggleSwitch(checked=False)
+        self.autostart_rgb_toggle.toggled.connect(
+            lambda c: (not self._syncing) and self.autoStartRgbChanged.emit(c)
         )
-        if not src:
-            return
-        try:
-            name = profiles.import_file(src)
-        except Exception as exc:
-            QMessageBox.warning(self, "Could not import", str(exc))
-            return
-        self.refresh_profiles()
-        self._select_name(name)
-        self.profile_status.setText(f"Imported profile: {name}")
+        r_auto.addWidget(self.autostart_rgb_toggle)
+        ul.addLayout(r_auto)
+        col.addWidget(ui_card)
 
-    def _profile_menu(self, pos):
-        item = self.profile_list.itemAt(pos)
-        if item:
-            self.profile_list.setCurrentItem(item)
-        menu = QMenu(self)
-        menu.addAction("Load", self._load_profile)
-        menu.addAction("Rename", self._rename_profile)
-        menu.addAction("Export", self._export_profile)
-        menu.addSeparator()
-        menu.addAction("Delete", self._delete_profile)
-        menu.exec(self.profile_list.mapToGlobal(pos))
+        # Updates & Backup
+        upd_card, udl = _card("Updates & Configuration Backup")
+        ver_row = QHBoxLayout()
+        ver_lbl = QLabel(f"Installed Version:  v{config.APP_VERSION}")
+        ver_lbl.setObjectName("DeviceName")
+        ver_row.addWidget(ver_lbl)
+        ver_row.addStretch(1)
+        self.check_upd_btn = QPushButton("Check for Updates")
+        self.check_upd_btn.setProperty("role", "primary")
+        self.check_upd_btn.clicked.connect(self._check_updates)
+        ver_row.addWidget(self.check_upd_btn)
+        udl.addLayout(ver_row)
 
-    def _open_folder(self):
-        profiles.PROFILE_DIR.mkdir(exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(profiles.PROFILE_DIR)))
+        self.upd_status = QLabel("Checks GitHub Releases for ghoshshovon80-lang/portronics-hydra-10")
+        self.upd_status.setObjectName("Muted")
+        self.upd_status.setWordWrap(True)
+        udl.addWidget(self.upd_status)
 
-    # ------------------------------------------------------------------
-    # Safety
-    # ------------------------------------------------------------------
-    def _build_safety(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(12)
+        upd_btns = QHBoxLayout()
+        self.open_rel_btn = QPushButton("Open GitHub Releases")
+        self.open_rel_btn.setProperty("role", "ghost")
+        self.open_rel_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._latest_release_url)))
+        upd_btns.addWidget(self.open_rel_btn)
+        upd_btns.addStretch(1)
 
-        card, inner = _card("Safety model")
-        inner.addWidget(self._muted(
-            "This app sends transient live lighting commands only: 0x08 on HID "
-            "feature report 0x06 (520 bytes, usage page 0xFF00) for USB Wired "
-            "mode, or 0x88 on HID output report 0x13 (usage page 0xFF02) for "
-            "the 2.4 GHz dongle. Non-volatile config command 0x04 is never sent."
-        ))
-        inner.addWidget(self._muted(
-            "Stop streaming and the keyboard's own firmware lighting resumes "
-            "within about a second. If typing ever misbehaves: stop, unplug the "
-            "cable or dongle, wait 5 seconds, replug, and test the Fn keys."
-        ))
-        lay.addWidget(card)
+        exp_btn = QPushButton("Export All Settings…")
+        exp_btn.clicked.connect(self._export_settings)
+        upd_btns.addWidget(exp_btn)
+        imp_btn = QPushButton("Import Settings…")
+        imp_btn.clicked.connect(self._import_settings)
+        upd_btns.addWidget(imp_btn)
+        udl.addLayout(upd_btns)
 
-        card2, inner2 = _card("Hardware limits")
-        inner2.addWidget(self._muted(
-            "USB Wired (258A:010C): up to 60 FPS full-board Screen & Music sync. "
-            "2.4 GHz dongle (3554:FA09): roughly 8–10 FPS full-board due to RF "
-            "chunk ceiling (~64 chunks/s). Bluetooth mode is not supported."
-        ))
-        lay.addWidget(card2)
+        col.addWidget(upd_card)
+        return col
 
-        card4, inner4 = _card("Host-side features")
-        inner4.addWidget(self._muted(
-            "Key Bindings is a Windows-level remapper, not keyboard firmware. It "
-            "works only while this app is open, stores bindings in bindings.json "
-            "on this PC, and starts switched off after every restart. Elevated "
-            "apps and some anti-cheat games ignore injected keys. The keyboard "
-            "itself stores no remaps."
-        ))
-        lay.addWidget(card4)
-
-        card3, inner3 = _card("About")
-        inner3.addWidget(self._muted(
-            f"Hydra 10 RGB {VERSION}\n"
-            "GUI: PySide6 / Qt 6 · Backend: rgb_controller.py\n"
-            "Devices: Portronics Hydra 10 (USB Wired 258A:010C & 2.4 GHz 3554:FA09)"
-        ))
-        lay.addWidget(card3)
-        lay.addStretch(1)
-        return page
-
-    # ------------------------------------------------------------------
     def _grid_value(self, grid: QGridLayout, row: int, label: str, value: str) -> QLabel:
         lbl = QLabel(label)
         lbl.setObjectName("Muted")
@@ -472,39 +300,114 @@ class SettingsPage(QWidget):
         grid.addWidget(val, row, 1)
         return val
 
-    @staticmethod
-    def _muted(text: str) -> QLabel:
-        lbl = QLabel(text)
-        lbl.setObjectName("Muted")
-        lbl.setWordWrap(True)
-        return lbl
+    def _emit_accent(self):
+        if not self._syncing:
+            self.accentSyncChanged.emit(self.accent_sync_toggle.isChecked(), self.cfg.custom_accent)
 
-    # ------------------------------------------------------------------
+    def _pick_accent(self):
+        c = QColorDialog.getColor(QColor(self.cfg.custom_accent), self, "Custom UI Accent")
+        if c.isValid():
+            self.cfg.custom_accent = c.name()
+            self._update_accent_swatch()
+            self.accentSyncChanged.emit(self.accent_sync_toggle.isChecked(), self.cfg.custom_accent)
+
+    def _emit_startup(self):
+        if not self._syncing:
+            self.startupChanged.emit(self.startup_toggle.isChecked(), self.minimized_toggle.isChecked())
+
+    def _check_updates(self):
+        if self._update_thread and self._update_thread.isRunning():
+            return
+        self.check_upd_btn.setEnabled(False)
+        self.upd_status.setText("Checking GitHub Releases…")
+        self._update_thread = UpdateCheckerThread(config.APP_VERSION, config.GITHUB_REPO, self)
+        self._update_thread.finishedCheck.connect(self._on_update_result)
+        self._update_thread.start()
+
+    def _on_update_result(self, res: dict):
+        self.check_upd_btn.setEnabled(True)
+        status = res.get("status")
+        url = res.get("release_url")
+        if url:
+            self._latest_release_url = url
+        if status == "update_available":
+            ver = res.get("latest_version", "")
+            self.upd_status.setText(f"Update available: v{ver}! Click 'Open GitHub Releases' to download.")
+            self.open_rel_btn.setText(f"Download v{ver} →")
+        elif status == "up_to_date":
+            self.upd_status.setText(f"You are up to date (v{config.APP_VERSION}).")
+        elif status == "no_releases":
+            self.upd_status.setText("Connected to GitHub · No published releases yet (running local build).")
+        else:
+            self.upd_status.setText(f"Could not check updates: {res.get('error', 'offline')}")
+
+    def _export_settings(self):
+        dest, _ = QFileDialog.getSaveFileName(self, "Export App Settings", "hydra10_settings.json", "JSON (*.json)")
+        if not dest:
+            return
+        try:
+            config.save_settings(self.cfg)
+            Path(dest).write_text(config.SETTINGS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+            QMessageBox.information(self, "Exported", f"Settings saved to {dest}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+
+    def _import_settings(self):
+        src, _ = QFileDialog.getOpenFileName(self, "Import App Settings", "", "JSON (*.json)")
+        if not src:
+            return
+        try:
+            data = json.loads(Path(src).read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Invalid settings JSON")
+            self.settingsImported.emit(data)
+        except Exception as exc:
+            QMessageBox.warning(self, "Import failed", str(exc))
+
+    def apply_config(self, cfg: config.AppSettings):
+        self.cfg = cfg
+        self._syncing = True
+        for combo, val in (
+            (self.rate_combo, cfg.rate_profile),
+            (self.wired_order, cfg.wired_order),
+            (self.hotkey_combo, cfg.hotkey_mode),
+            (self.theme_combo, cfg.theme),
+        ):
+            idx = combo.findData(val)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        self.accent_sync_toggle.setChecked(cfg.sync_accent_with_rgb)
+        self.startup_toggle.setChecked(cfg.start_with_windows or config.is_windows_startup_enabled())
+        self.minimized_toggle.setChecked(cfg.launch_minimized)
+        self.autostart_rgb_toggle.setChecked(cfg.auto_start_rgb)
+        self._syncing = False
+        self._update_accent_swatch()
+
+    def _update_accent_swatch(self):
+        border = self._tokens.get("border", "#2A2F3A")
+        self.accent_btn.setStyleSheet(
+            f"background:{self.cfg.custom_accent}; border:1px solid {border}; border-radius:6px;"
+        )
+
     def set_device(self, info, ok: bool, error: str | None):
         if ok and info is not None:
             product = info.product or "Hydra 10"
             mfr = f" ({info.manufacturer})" if info.manufacturer else ""
             self.conn_device.setText(f"{product}{mfr}")
             self.conn_receiver.setText(
-                f"{info.mode_label} · {info.vid:04X}:{info.pid:04X} · usage page 0x{info.usage_page:04X}"
+                f"{info.mode_label} · {info.vid:04X}:{info.pid:04X} · 0x{info.usage_page:04X}"
             )
             if info.is_wired:
                 self.conn_status.setText("Connected · USB Wired mode (30–45 FPS continuous)")
-                self.conn_report.setText(
-                    "report 0x06 · 519-byte feature (cmd 0x08) verified"
-                    if info.output_ok else "report 0x06 not found"
-                )
+                self.conn_report.setText("report 0x06 · 519-byte feature (cmd 0x08)")
             else:
-                self.conn_status.setText("Connected · 2.4 GHz receiver (read-only discovery complete)")
-                self.conn_report.setText(
-                    "report 0x13 · 19-byte output (cmd 0x88) verified"
-                    if info.output_ok else "report 0x13 not found"
-                )
+                self.conn_status.setText("Connected · 2.4 GHz dongle (8–10 FPS chunked RF)")
+                self.conn_report.setText("report 0x13 · 19-byte output (cmd 0x88)")
         else:
-            self.conn_status.setText("Device not found · plug in USB cable or 2.4 GHz dongle and press Reconnect")
+            self.conn_status.setText("Device Disconnected — Reconnecting… Plug in USB cable or 2.4 GHz dongle.")
             self.conn_device.setText("—")
             self.conn_receiver.setText("—")
-            self.conn_report.setText("not available")
+            self.conn_report.setText("waiting for device…")
             if error:
                 self.conn_status.setToolTip(error)
 
@@ -514,6 +417,13 @@ class SettingsPage(QWidget):
         self.stat_fps.setText("—" if fps is None else f"{fps:.1f}")
         self.stat_error.setText(last_error or "none")
 
-    def set_streaming(self, streaming: bool):
-        self.start_btn.setEnabled(not streaming)
-        self.stop_btn.setEnabled(streaming)
+    def apply_palette(self, tokens: dict[str, str]):
+        self._tokens = tokens
+        for sw in (
+            self.accent_sync_toggle,
+            self.startup_toggle,
+            self.minimized_toggle,
+            self.autostart_rgb_toggle,
+        ):
+            sw.set_palette_colors(tokens["accent"], tokens["border"], tokens["text"])
+        self._update_accent_swatch()

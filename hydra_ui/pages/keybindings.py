@@ -1,10 +1,9 @@
-"""Key Bindings page: host-side remapping, not onboard macro storage."""
+"""Macros & Keybinds page: host-side remapping and macro/shortcut helper."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -15,6 +14,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -23,15 +23,26 @@ from PySide6.QtWidgets import (
 from backend import rgb_controller as core
 from hydra_ui import remap
 from hydra_ui.widgets.keyboard import KeyboardWidget
+from hydra_ui.widgets.toggle_switch import ToggleSwitch
 
 ACTIONS = [
     ("Remap to key", "key"),
-    ("Send text", "text"),
+    ("Send text / macro snippet", "text"),
     ("Send shortcut", "shortcut"),
     ("Open app / file", "launch"),
     ("Media key", "media"),
     ("Disable key", "disable"),
 ]
+
+QUICK_SHORTCUTS = (
+    "Custom…",
+    "Ctrl+Shift+Esc",
+    "Win+Shift+S",
+    "Alt+F4",
+    "Ctrl+Alt+Del",
+    "Win+D",
+    "Alt+Tab",
+)
 
 
 class KeyBindingsPage(QWidget):
@@ -47,51 +58,72 @@ class KeyBindingsPage(QWidget):
         self.refresh_list()
         self.remap.set_bindings(self.bindings)
 
-    # ------------------------------------------------------------------
-    # Layout
-    # ------------------------------------------------------------------
     def _build_ui(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(9)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
 
-        banner = QLabel(
-            "⚠  Host-side remapping only. Windows intercepts these keys — on any "
-            "keyboard connected to this PC — while Hydra 10 RGB is open; nothing "
-            "is stored on the keyboard. It will not work in BIOS, on another PC, "
-            "or in elevated apps and some anti-cheat games."
-        )
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        outer.addWidget(scroll, 1)
+
+        content = QWidget()
+        scroll.setWidget(content)
+        root = QVBoxLayout(content)
+        root.setContentsMargins(2, 2, 10, 6)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        tbox = QVBoxLayout()
+        tbox.setSpacing(1)
+        title = QLabel("Macros & Keybinds")
+        title.setObjectName("PageTitle")
+        sub = QLabel("Host-side Windows remapper & shortcut helper (non-invasive, stored in bindings.json)")
+        sub.setObjectName("Muted")
+        tbox.addWidget(title)
+        tbox.addWidget(sub)
+        head.addLayout(tbox)
+        head.addStretch(1)
+
+        self.status = QLabel("Inactive")
+        self.status.setObjectName("BadgeNeutral")
+        head.addWidget(self.status)
+        self.enable_toggle = ToggleSwitch(checked=False)
+        self.enable_toggle.toggled.connect(self._toggle)
+        head.addWidget(self.enable_toggle)
+        root.addLayout(head)
+
+        banner = QFrame()
         banner.setObjectName("Banner")
-        banner.setWordWrap(True)
-        banner.setContentsMargins(12, 8, 12, 8)
+        bl = QHBoxLayout(banner)
+        bl.setContentsMargins(12, 8, 12, 8)
+        b_lbl = QLabel(
+            "⚠  Host-side remapping runs in Windows only while this app is open (nothing is flashed to keyboard EEPROM). "
+            "Master switch starts OFF after every restart for safety."
+        )
+        b_lbl.setObjectName("Muted")
+        b_lbl.setWordWrap(True)
+        bl.addWidget(b_lbl)
         root.addWidget(banner)
 
-        self.board = KeyboardWidget(self.state, self.engine)
-        self.board.setMinimumHeight(190)
-        self.board.setMaximumHeight(250)
+        kb_card = QFrame()
+        kb_card.setObjectName("HeroCard")
+        kb_lay = QVBoxLayout(kb_card)
+        kb_lay.setContentsMargins(12, 10, 12, 10)
+        self.board = KeyboardWidget(self.state, self.engine, interactive=True)
+        self.board.setMinimumHeight(185)
+        self.board.setMaximumHeight(230)
         self.board.keyClicked.connect(self.select_key)
-        root.addWidget(self.board, 1)
-
-        master = QHBoxLayout()
-        master.setContentsMargins(2, 0, 2, 0)
-        self.enable_box = QCheckBox("Enable host-side remapping")
-        self.enable_box.toggled.connect(self._toggle)
-        master.addWidget(self.enable_box)
-        self.status = QLabel("Inactive")
-        self.status.setObjectName("Faint")
-        master.addSpacing(8)
-        master.addWidget(self.status)
-        master.addStretch(1)
-        note = QLabel("Master switch off = normal typing")
-        note.setObjectName("Faint")
-        master.addWidget(note)
-        root.addLayout(master)
+        kb_lay.addWidget(self.board)
+        root.addWidget(kb_card)
 
         body = QHBoxLayout()
         body.setSpacing(12)
         body.addWidget(self._build_editor(), 11)
         body.addWidget(self._build_list(), 9)
-        root.addLayout(body, 1)
+        root.addLayout(body)
+        root.addStretch(1)
 
     def _build_editor(self) -> QWidget:
         card = QFrame()
@@ -100,17 +132,16 @@ class KeyBindingsPage(QWidget):
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(8)
 
-        title = QLabel("Selected key")
+        title = QLabel("Selected Key Action")
         title.setObjectName("SectionTitle")
         lay.addWidget(title)
 
-        self.selected_label = QLabel("Click a key on the board above.")
+        self.selected_label = QLabel("Click a key on the keyboard above.")
         self.selected_label.setObjectName("DeviceName")
         lay.addWidget(self.selected_label)
 
         self.fn_note = QLabel(
-            "Fn is handled inside the keyboard firmware and never reaches "
-            "Windows, so it cannot be remapped host-side."
+            "Fn is handled inside the keyboard firmware and never reaches Windows, so it cannot be remapped host-side."
         )
         self.fn_note.setObjectName("Faint")
         self.fn_note.setWordWrap(True)
@@ -124,7 +155,7 @@ class KeyBindingsPage(QWidget):
         lay.addWidget(self.action_combo)
 
         self.stack = QStackedWidget()
-        self.stack.setMinimumHeight(74)
+        self.stack.setMinimumHeight(78)
 
         self.key_combo = QComboBox()
         self.key_combo.addItems(remap.TARGET_NAMES)
@@ -132,12 +163,21 @@ class KeyBindingsPage(QWidget):
         self.stack.addWidget(self.key_combo)
 
         self.text_edit = QLineEdit()
-        self.text_edit.setPlaceholderText("Text to type, e.g. your email address")
+        self.text_edit.setPlaceholderText("Macro text to type, e.g. gg wp or email")
         self.stack.addWidget(self.text_edit)
 
+        sc_box = QWidget()
+        sc_lay = QHBoxLayout(sc_box)
+        sc_lay.setContentsMargins(0, 0, 0, 0)
+        sc_lay.setSpacing(6)
         self.shortcut_edit = QLineEdit()
         self.shortcut_edit.setPlaceholderText("Shortcut, e.g. Ctrl+Shift+Esc")
-        self.stack.addWidget(self.shortcut_edit)
+        sc_lay.addWidget(self.shortcut_edit, 1)
+        self.shortcut_presets = QComboBox()
+        self.shortcut_presets.addItems(QUICK_SHORTCUTS)
+        self.shortcut_presets.currentTextChanged.connect(self._on_preset_shortcut)
+        sc_lay.addWidget(self.shortcut_presets)
+        self.stack.addWidget(sc_box)
 
         launch_box = QWidget()
         launch_lay = QHBoxLayout(launch_box)
@@ -156,7 +196,7 @@ class KeyBindingsPage(QWidget):
             self.media_combo.addItem(label, value)
         self.stack.addWidget(self.media_combo)
 
-        disable_note = QLabel("The key will be swallowed (useful for a broken key).")
+        disable_note = QLabel("The key will be swallowed (useful for disabling Win key while gaming).")
         disable_note.setObjectName("Muted")
         disable_note.setWordWrap(True)
         self.stack.addWidget(disable_note)
@@ -164,7 +204,7 @@ class KeyBindingsPage(QWidget):
         lay.addWidget(self.stack)
 
         buttons = QHBoxLayout()
-        self.apply_btn = QPushButton("Apply binding")
+        self.apply_btn = QPushButton("Apply Binding")
         self.apply_btn.setProperty("role", "primary")
         self.apply_btn.clicked.connect(self.apply_binding)
         buttons.addWidget(self.apply_btn)
@@ -188,34 +228,33 @@ class KeyBindingsPage(QWidget):
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(8)
 
-        title = QLabel("Active bindings")
+        title = QLabel("Active Bindings")
         title.setObjectName("SectionTitle")
         lay.addWidget(title)
 
         self.list = QListWidget()
-        self.list.setMinimumHeight(170)
+        self.list.setMinimumHeight(165)
         self.list.itemDoubleClicked.connect(self._list_activated)
         lay.addWidget(self.list, 1)
 
         row = QHBoxLayout()
-        clear = QPushButton("Clear all")
+        clear = QPushButton("Clear All")
+        clear.setProperty("role", "danger")
         clear.clicked.connect(self._clear)
         row.addWidget(clear)
         row.addStretch(1)
         lay.addLayout(row)
 
-        hint = QLabel(
-            "Saved to bindings.json next to the app. Double-click an entry to "
-            "edit it. The master switch is always off after a restart."
-        )
+        hint = QLabel("Double-click an entry to edit. Toggle the switch at top-right to activate.")
         hint.setObjectName("Faint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         return card
 
-    # ------------------------------------------------------------------
-    # Editing
-    # ------------------------------------------------------------------
+    def _on_preset_shortcut(self, text: str):
+        if text and text != "Custom…":
+            self.shortcut_edit.setText(text)
+
     def select_key(self, led: int):
         key = remap.KEY_BY_LED.get(led)
         if key is None:
@@ -235,11 +274,11 @@ class KeyBindingsPage(QWidget):
         action = self.bindings.get(f"0x{led:02x}")
         if action:
             self._load_action(action)
-            self.editor_hint.setText("This key already has a binding; Apply updates it.")
+            self.editor_hint.setText("Existing binding loaded; Apply updates it.")
         else:
             self.action_combo.setCurrentIndex(0)
             self.stack.setCurrentIndex(0)
-            self.editor_hint.setText("Choose an action, then Apply.")
+            self.editor_hint.setText("Choose an action, then click Apply Binding.")
         self.remove_btn.setEnabled(bool(action))
 
     def _load_action(self, action: dict):
@@ -288,8 +327,7 @@ class KeyBindingsPage(QWidget):
                 QMessageBox.warning(
                     self,
                     "Shortcut not recognised",
-                    "Use names like Ctrl, Shift, Alt, Win and one key, "
-                    "for example Ctrl+Shift+Esc or Win+R.",
+                    "Use names like Ctrl, Shift, Alt, Win and one key, e.g. Ctrl+Shift+Esc.",
                 )
                 return None
             return {"type": "shortcut", "value": text}
@@ -303,9 +341,7 @@ class KeyBindingsPage(QWidget):
         return None
 
     def apply_binding(self):
-        if self.selected_led is None:
-            return
-        if remap.KEY_VK.get(self.selected_led) is None:
+        if self.selected_led is None or remap.KEY_VK.get(self.selected_led) is None:
             return
         action = self._current_action()
         if action is None:
@@ -328,9 +364,7 @@ class KeyBindingsPage(QWidget):
     def _clear(self):
         if not self.bindings:
             return
-        if QMessageBox.question(
-            self, "Clear bindings", f"Remove all {len(self.bindings)} binding(s)?"
-        ) != QMessageBox.Yes:
+        if QMessageBox.question(self, "Clear bindings", f"Remove all {len(self.bindings)} binding(s)?") != QMessageBox.Yes:
             return
         self.bindings.clear()
         self._persist()
@@ -359,24 +393,16 @@ class KeyBindingsPage(QWidget):
         if led is not None:
             self.select_key(int(led))
 
-    # ------------------------------------------------------------------
-    # Master switch
-    # ------------------------------------------------------------------
     def _toggle(self, enabled: bool):
         if enabled:
             if not self.bindings:
-                self.enable_box.setChecked(False)
-                QMessageBox.information(
-                    self, "No bindings", "Add at least one binding before enabling."
-                )
+                self.enable_toggle.setChecked(False)
+                QMessageBox.information(self, "No bindings", "Add at least one binding before enabling.")
                 return
             self.remap.set_bindings(self.bindings)
             if not self.remap.start():
-                self.enable_box.setChecked(False)
-                QMessageBox.warning(
-                    self, "Could not start",
-                    self.remap.error or "Windows refused the keyboard hook.",
-                )
+                self.enable_toggle.setChecked(False)
+                QMessageBox.warning(self, "Could not start", self.remap.error or "Windows refused hook.")
                 return
         else:
             self.remap.stop()
@@ -384,16 +410,18 @@ class KeyBindingsPage(QWidget):
 
     def _update_status(self):
         if self.remap.active:
-            self.status.setText(f"Active · {len(self.bindings)} binding(s)")
-            self.status.setStyleSheet(f"color: {self._palette_tokens.get('ok', '#4ADE80')};")
+            self.status.setText(f"● Active · {len(self.bindings)} binding(s)")
+            self.status.setObjectName("BadgeConnected")
         else:
             self.status.setText("Inactive")
-            self.status.setStyleSheet(f"color: {self._palette_tokens.get('muted', '#9A9AA5')};")
+            self.status.setObjectName("BadgeNeutral")
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
 
-    # ------------------------------------------------------------------
     def apply_palette(self, tokens: dict[str, str]):
         self._palette_tokens = tokens
         self.board.set_palette(tokens)
+        self.enable_toggle.set_palette_colors(tokens["accent"], tokens["border"], tokens["text"])
         self._update_status()
 
     def shutdown(self):

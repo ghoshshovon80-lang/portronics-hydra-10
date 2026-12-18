@@ -3,20 +3,20 @@ setlocal
 for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 cd /d "%ROOT%"
 
-python -m PyInstaller --noconfirm --clean --onefile --windowed ^
-  --name PortronicsHydra10 ^
-  --icon assets\app_icon.ico ^
-  --add-data "assets;assets" ^
-  --add-binary "hidapi.dll;." ^
-  --hidden-import hid ^
-  --hidden-import PIL.ImageGrab ^
-  --hidden-import numpy ^
-  --collect-all hid ^
-  --collect-all soundcard ^
-  --exclude-module PySide6.QtWebEngineCore ^
-  --exclude-module PySide6.QtWebEngineWidgets ^
-  --exclude-module PySide6.QtWebEngineQuick ^
-  --exclude-module PySide6.QtPdf ^
-  --exclude-module PySide6.Qt3DCore ^
-  --exclude-module PySide6.QtQuick ^
-  gui_qt.py
+echo [0/3] Closing any running PortronicsHydra10.exe instance...
+taskkill /IM PortronicsHydra10.exe /T /F >nul 2>&1
+
+echo [1/3] Generating multi-size DIB+PNG Windows icon...
+python tools\generate_icon.py
+if errorlevel 1 exit /b 1
+
+echo [2/3] Building PortronicsHydra10.exe via PyInstaller spec...
+python -m PyInstaller --noconfirm --clean PortronicsHydra10.spec
+if errorlevel 1 exit /b 1
+
+echo [3/3] Updating shortcut and refreshing Shell icon cache...
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\create_shortcut.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\refresh_icon_cache.ps1
+
+echo.
+echo Build complete: %ROOT%\dist\PortronicsHydra10.exe

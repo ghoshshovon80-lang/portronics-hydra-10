@@ -367,16 +367,72 @@ def build_wired_frame(
 # --------------------------------------------------------------------------
 # Effects
 # --------------------------------------------------------------------------
-EFFECTS = ("off", "solid", "breathing", "spectrum", "rainbow", "rainbow_wave",
-           "pulse", "per_key", "screen", "music")
+EFFECTS = (
+    "off",
+    "solid",
+    "gradient",
+    "breathing",
+    "pulse",
+    "spectrum",
+    "rainbow",
+    "rainbow_wave",
+    "reactive",
+    "sysmon",
+    "per_key",
+    "screen",
+    "music",
+)
+
+MUSIC_PALETTES: dict[str, tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = {
+    "cyberpunk": ((244, 63, 180), (139, 92, 246), (34, 211, 238)),
+    "fire": ((239, 68, 68), (249, 115, 22), (250, 204, 21)),
+    "aurora": ((16, 185, 129), (34, 211, 238), (59, 130, 246)),
+    "mono": ((225, 232, 245), (240, 245, 255), (255, 255, 255)),
+}
+
+_SYSMON_METER_LEDS = (7, 13, 19, 25, 31, 37, 43, 49, 55, 61, 67, 73)  # keys 1..=
+
+
+def _lerp_rgb(
+    a: tuple[int, int, int], b: tuple[int, int, int], t: float
+) -> tuple[int, int, int]:
+    t = max(0.0, min(1.0, t))
+    return (
+        int(round(a[0] + (b[0] - a[0]) * t)),
+        int(round(a[1] + (b[1] - a[1]) * t)),
+        int(round(a[2] + (b[2] - a[2]) * t)),
+    )
+
+
+def _sysmon_color(load: float) -> tuple[int, int, int]:
+    """Interpolate cool blue -> green -> amber -> red for 0..1 load/temp."""
+    t = max(0.0, min(1.0, load))
+    stops = (
+        (0.00, (34, 211, 238)),
+        (0.35, (34, 197, 94)),
+        (0.68, (245, 158, 11)),
+        (1.00, (239, 68, 68)),
+    )
+    for i in range(len(stops) - 1):
+        t0, c0 = stops[i]
+        t1, c1 = stops[i + 1]
+        if t <= t1:
+            return _lerp_rgb(c0, c1, (t - t0) / max(1e-6, t1 - t0))
+    return stops[-1][1]
 
 
 @dataclass
 class LightingState:
     effect: str = "solid"
     color: str = "#22d3ee"
+    color2: str = "#7c5cfc"
     brightness: int = 100
     speed: int = 50
+    direction: str = "ltr"
+    breath_min: int = 8
+    breath_max: int = 100
+    breath_curve: str = "sine"
+    idle_multiplier: float = 1.0
     per_key: dict[int, str] = field(default_factory=dict)
     max_chunks: int = MAX_CHUNKS
     wired_order: str = "RGB"
@@ -385,6 +441,16 @@ class LightingState:
     bass: float = 0.0
     mid: float = 0.0
     treble: float = 0.0
+    music_palette: str = "base"
+    music_floor: float = 0.16
+    # system monitor values written by SystemMonitorWorker
+    sysmon_load: float = 0.0
+    sysmon_temp: float | None = None
+    sysmon_metric: str = "auto"
+    # reactive typing state written by ReactiveTypingWatcher
+    reactive_mode: str = "ripple"
+    reactive_hits: dict[int, float] = field(default_factory=dict)
+    reactive_heat: dict[int, float] = field(default_factory=dict)
 
     def speed_factor(self) -> float:
         return 0.15 + (max(0, min(100, self.speed)) / 100.0) * 2.35
@@ -406,15 +472,28 @@ class EffectEngine:
             self._hex_cache[hex_color] = rgb
         return rgb
 
+    @staticmethod
+    def _breath_wave(phase: float, curve: str) -> float:
+        unit = (phase % (2 * math.pi)) / (2 * math.pi)
+        if curve == "triangle":
+            return 1.0 - abs(2.0 * unit - 1.0)
+        raw = (math.sin(phase) + 1.0) * 0.5
+        if curve == "ease":
+            return raw * raw * (3.0 - 2.0 * raw)
+        return raw
+
     def frame(self, state: LightingState, t_ms: float) -> list[tuple[int, int, int]]:
         out = [(0, 0, 0)] * 96
         base = self._rgb_cached(state.color)
+        base2 = self._rgb_cached(state.color2)
         b = state.brightness
-        bk = max(0.0, min(100.0, b)) / 100.0
+        idle_k = max(0.0, min(1.0, state.idle_multiplier))
+        bk = (max(0.0, min(100.0, b)) / 100.0) * idle_k
         sf = state.speed_factor()
         effect = state.effect
+        dir_sign = -1.0 if state.direction == "rtl" else 1.0
 
-        if effect == "off":
+        if effect == "off" or bk <= 0.001:
             return out
 
         if effect == "screen" and self._screen is not None:
@@ -425,14 +504,49 @@ class EffectEngine:
 
         if effect == "music":
             level = max(0.0, min(1.0, state.level))
-            # Keep an ambient glow floor during silent pauses so lighting never shuts off black.
+            bass = max(0.0, min(1.0, state.bass))
+            mid = max(0.0, min(1.0, state.mid))
+            treble = max(0.0, min(1.0, state.treble))
+            floor = max(0.05, min(0.45, state.music_floor))
+            pal = state.music_palette
+
+            if pal == "spectrum":
+                hue_base = (t_ms * 0.04 + bass * 90.0) % 360.0
+                for led, row, col, dist in _KEY_GEO:
+                    band = bass if row >= 3 else (mid if row >= 1 else treble)
+                    energy = max(floor, min(1.0, floor + (1.0 - floor) * (0.55 * band + 0.45 * level)))
+                    r, g, bl = hsv_to_rgb((hue_base + col * 140 + row * 22) % 360.0, 0.95, 1.0)
+                    k = bk * energy
+                    out[led] = (int(round(r * k)), int(round(g * k)), int(round(bl * k)))
+                return out
+
+            if pal in MUSIC_PALETTES:
+                c_bass, c_mid, c_treb = MUSIC_PALETTES[pal]
+                for led, row, col, _ in _KEY_GEO:
+                    if row >= 3:
+                        c = _lerp_rgb(c_bass, c_mid, col * 0.5)
+                        band = max(bass, level * 0.7)
+                    elif row >= 1:
+                        c = _lerp_rgb(c_mid, c_treb, col * 0.6)
+                        band = max(mid, level * 0.65)
+                    else:
+                        c = c_treb
+                        band = max(treble, level * 0.6)
+                    energy = max(floor, min(1.0, floor + (1.0 - floor) * band * 1.15))
+                    k = bk * energy
+                    out[led] = (int(round(c[0] * k)), int(round(c[1] * k)), int(round(c[2] * k)))
+                return out
+
+            # Default "base" palette: keeps ambient glow floor during silent pauses
             fr, fg, fb = base
-            ambient = bk * 0.14
-            dim = bk * (0.22 + 0.78 * level)
-            mr = max(int(round(fr * ambient)), int(min(255, state.bass * 255 * 1.25) * dim))
-            mg = max(int(round(fg * ambient)), int(min(255, state.mid * 255 * 1.25) * dim))
-            mb = max(int(round(fb * ambient)), int(min(255, state.treble * 255 * 1.25) * dim))
-            return [(mr, mg, mb)] * 96
+            ambient = bk * floor
+            dim = bk * (floor + (1.0 - floor) * level)
+            mr = max(int(round(fr * ambient)), int(min(255, bass * 255 * 1.25) * dim))
+            mg = max(int(round(fg * ambient)), int(min(255, mid * 255 * 1.25) * dim))
+            mb = max(int(round(fb * ambient)), int(min(255, treble * 255 * 1.25) * dim))
+            for led, _, _, _ in _KEY_GEO:
+                out[led] = (mr, mg, mb)
+            return out
 
         if effect == "per_key":
             for led, value in list(state.per_key.items()):
@@ -448,30 +562,40 @@ class EffectEngine:
                 out[led] = c
             return out
 
+        if effect == "gradient":
+            for led, row, col, _ in _KEY_GEO:
+                t_pos = (1.0 - col) if dir_sign < 0 else col
+                t_mix = max(0.0, min(1.0, t_pos * 0.85 + (row / 4.0) * 0.15))
+                r, g, bl = _lerp_rgb(base, base2, t_mix)
+                out[led] = (int(round(r * bk)), int(round(g * bk)), int(round(bl * bk)))
+            return out
+
         if effect == "breathing":
             phase = (t_ms * 0.001 * sf) % (2 * math.pi)
-            wave = (math.sin(phase) + 1) * 0.5
-            k = bk * (0.08 + 0.92 * wave)
+            wave = self._breath_wave(phase, state.breath_curve)
+            lo = max(0.0, min(0.95, state.breath_min / 100.0))
+            hi = max(lo + 0.02, min(1.0, state.breath_max / 100.0))
+            k = bk * (lo + (hi - lo) * wave)
             c = (int(round(br * k)), int(round(bg * k)), int(round(bb * k)))
             for led, _, _, _ in _KEY_GEO:
                 out[led] = c
             return out
 
         if effect == "spectrum":
-            rgb = scale(hsv_to_rgb((t_ms * 0.06 * sf) % 360, 1, 1), b)
+            rgb = scale(hsv_to_rgb((t_ms * 0.06 * sf) % 360, 1, 1), b * idle_k)
             for led, _, _, _ in _KEY_GEO:
                 out[led] = rgb
             return out
 
         if effect == "rainbow":
-            t_shift = t_ms * 0.03 * sf
+            t_shift = t_ms * 0.03 * sf * dir_sign
             for led, _, col, _ in _KEY_GEO:
                 r, g, bl = hsv_to_rgb((col * 360 + t_shift) % 360, 1, 1)
                 out[led] = (int(round(r * bk)), int(round(g * bk)), int(round(bl * bk)))
             return out
 
         if effect == "rainbow_wave":
-            t_shift = t_ms * 0.08 * sf
+            t_shift = t_ms * 0.08 * sf * dir_sign
             for led, row, col, _ in _KEY_GEO:
                 r, g, bl = hsv_to_rgb((row * 40 + col * 220 + t_shift) % 360, 0.95, 1)
                 out[led] = (int(round(r * bk)), int(round(g * bk)), int(round(bl * bk)))
@@ -479,10 +603,72 @@ class EffectEngine:
 
         if effect == "pulse":
             t_phase = t_ms * 0.0035 * sf
+            lo = max(0.0, min(0.9, state.breath_min / 100.0))
+            hi = max(lo + 0.05, min(1.0, state.breath_max / 100.0))
             for led, _, _, dist in _KEY_GEO:
                 wave = (math.sin(t_phase - dist * 4.2) + 1) * 0.5
-                k = bk * (0.06 + 0.94 * wave)
+                k = bk * (lo + (hi - lo) * wave)
                 out[led] = (int(round(br * k)), int(round(bg * k)), int(round(bb * k)))
+            return out
+
+        if effect == "reactive":
+            now = time.perf_counter()
+            decay_s = max(0.35, 1.45 - (sf * 0.35))
+            hits = dict(state.reactive_hits)
+            heat_map = dict(state.reactive_heat)
+            amb = (int(round(base2[0] * 0.14 * bk)), int(round(base2[1] * 0.14 * bk)), int(round(base2[2] * 0.14 * bk)))
+            active_hits: list[tuple[int, float, float, float]] = []
+            for k in KEYS:
+                ts = hits.get(k.led)
+                if ts is not None:
+                    age = now - ts
+                    if age <= decay_s:
+                        active_hits.append((k.row, k.col, age, max(0.0, 1.0 - age / decay_s)))
+
+            for k in KEYS:
+                intensity = 0.0
+                if state.reactive_mode == "heatmap":
+                    intensity = min(1.0, heat_map.get(k.led, 0.0))
+                ts = hits.get(k.led)
+                if ts is not None:
+                    age = now - ts
+                    if age <= decay_s:
+                        intensity = max(intensity, 1.0 - age / decay_s)
+                if state.reactive_mode == "ripple" and active_hits:
+                    for h_row, h_col, age, fade in active_hits:
+                        d = math.hypot((k.col - h_col) * 4.0, (k.row - h_row) * 0.55)
+                        ring_r = age * 4.5
+                        ring = max(0.0, 1.0 - abs(d - ring_r) * 1.4) * fade * 0.85
+                        intensity = max(intensity, ring)
+                if state.reactive_mode == "heatmap":
+                    warm = _lerp_rgb(base2, (255, 60, 40), intensity)
+                    r, g, bl = _lerp_rgb(base2, warm, min(1.0, intensity * 1.2))
+                    k_scale = bk * (0.16 + 0.84 * intensity)
+                    out[k.led] = (int(round(r * k_scale)), int(round(g * k_scale)), int(round(bl * k_scale)))
+                elif intensity > 0.01:
+                    r, g, bl = _lerp_rgb((amb[0], amb[1], amb[2]), (int(br * bk), int(bg * bk), int(bb * bk)), intensity)
+                    out[k.led] = (r, g, bl)
+                else:
+                    out[k.led] = amb
+            return out
+
+        if effect == "sysmon":
+            load = max(0.0, min(1.0, state.sysmon_load))
+            tone = _sysmon_color(load)
+            lit_count = max(1, int(round(load * len(_SYSMON_METER_LEDS))))
+            meter_active = set(_SYSMON_METER_LEDS[:lit_count])
+            for led, row, _, _ in _KEY_GEO:
+                if led in _SYSMON_METER_LEDS:
+                    if led in meter_active:
+                        idx_pos = _SYSMON_METER_LEDS.index(led) / max(1, len(_SYSMON_METER_LEDS) - 1)
+                        mc = _sysmon_color(idx_pos)
+                        out[led] = (int(round(mc[0] * bk)), int(round(mc[1] * bk)), int(round(mc[2] * bk)))
+                    else:
+                        out[led] = (int(round(tone[0] * 0.14 * bk)), int(round(tone[1] * 0.14 * bk)), int(round(tone[2] * 0.14 * bk)))
+                else:
+                    pulse = 0.72 + 0.28 * math.sin(t_ms * 0.002 * (0.6 + load * 1.4))
+                    k = bk * (0.35 + 0.65 * load) * pulse
+                    out[led] = (int(round(tone[0] * k)), int(round(tone[1] * k)), int(round(tone[2] * k)))
             return out
 
         c = (int(round(br * bk)), int(round(bg * bk)), int(round(bb * bk)))
@@ -886,7 +1072,7 @@ class HydraController:
             frame_start = time.perf_counter()
             t_ms = (frame_start - start) * 1000.0
             colors = engine.frame(state, t_ms)
-            static = state.effect in ("solid", "per_key", "off")
+            static = state.effect in ("solid", "gradient", "per_key", "off")
             if static:
                 digest = hash((tuple(colors[led] for led in KEY_LEDS), state.wired_order))
                 # Active keep-alive every 0.25 s prevents wired controller timeout
@@ -933,7 +1119,7 @@ class HydraController:
 
                     chunks = build_chunks(encode_groups(groups))
                     digest = hash(b"".join(chunks))
-                    static = state.effect in ("solid", "per_key", "off")
+                    static = state.effect in ("solid", "gradient", "per_key", "off")
 
                     # Static colours are refreshed every 0.5 s to maintain active overlay.
                     if static and digest == last_hash and (frame_start - last_send) < 0.5:

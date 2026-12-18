@@ -4,7 +4,7 @@ Dual-mode software RGB control for the **Portronics Hydra 10**:
 - **USB Wired (`258A:010C`):** transient RAM live-streaming command `0x08` on 520-byte HID Feature report `0x06` (`0xFF00` `MI_01&Col06`), supporting **30–60 FPS** animations, low-latency Screen Sync, and beat-reactive Music Sync.
 - **2.4 GHz Wireless (`3554:FA09`):** verified live-lighting command `0x88` on 19-byte HID Output report `0x13` (`0xFF02`).
 
-> **Status: 2.4 GHz verified end-to-end (2026-11-30 & 2026-12-07); USB Wired `0x08` dual-mode & Sync optimizations integrated (2026-12-07).**
+> **Status: v2.1.0 Studio Redesign (2026-12-18) · 2.4 GHz (`0x88`) & USB Wired (`0x08`) verified.**
 > Neither transport implements non-volatile config command `0x04` or touches firmware/EEPROM — stop streaming and firmware lighting resumes automatically. See `docs/verification.md`.
 
 ---
@@ -13,14 +13,16 @@ Dual-mode software RGB control for the **Portronics Hydra 10**:
 
 ```
 hydra10-rgb/
-├── gui_qt.py            entry point (PySide6)
-├── hydra_ui/            Qt GUI: shell, pages, widgets, theme, profiles
-├── backend/             hardware backend (rgb_controller.py, unchanged)
-├── assets/              application icon
-├── launchers/           double-click Windows launcher
+├── gui_qt.py            entry point (PySide6 + single-instance IPC + AppUserModelID)
+├── PortronicsHydra10.spec  PyInstaller one-file build spec
+├── hydra_ui/            Qt Studio shell, 6 pages, automation, theme, updater, widgets
+├── backend/             hardware backend (rgb_controller.py, 0x08/0x88 transient-only)
+├── assets/              hybrid DIB+PNG multi-size application icons
+├── launchers/           build_exe.bat & console-free Windows launcher
+├── installer/           Inno Setup installer script (PortronicsHydra10.iss)
 ├── docs/                hardware, protocol, safety, rollback, verification
 ├── legacy/              old Tkinter GUI (reference only)
-├── tools/               read-only discovery and diagnostic scripts
+├── tools/               icon generator, shortcut & cache helpers, HID diagnostics
 ├── requirements.txt
 └── README.md
 ```
@@ -32,21 +34,26 @@ hydra10-rgb/
 | `docs/safety_report.md` | risks, prohibitions, approval gate |
 | `docs/rollback.md` | exact recovery procedure |
 | `docs/verification.md` | on-hardware and GUI verification log |
-| `backend/rgb_controller.py` | controller + CLI (read-only by default) |
-| `gui_qt.py` | PySide6 desktop GUI entry point |
-| `hydra_ui/` | Qt shell, Lighting/Settings/Key Bindings pages, widgets |
+| `backend/rgb_controller.py` | controller, 13-effect engine + CLI (read-only by default) |
+| `gui_qt.py` | PySide6 desktop GUI entry point (`--minimized` supported) |
+| `PortronicsHydra10.spec` | PyInstaller build specification |
+| `hydra_ui/` | Qt shell, Dashboard, Lighting Studio, Sync Studio, Keybinds, Profiles & Auto, Settings |
+| `hydra_ui/automation.py` | foreground app monitor, idle auto-dim timer, system monitor, reactive watcher |
+| `hydra_ui/config.py` | persistent `settings.json` & Windows Startup registry helpers |
+| `hydra_ui/updater.py` | non-blocking GitHub Releases update checker |
 | `hydra_ui/remap.py` | host-side Windows keyboard hook and binding storage |
-| `hydra_ui/pages/keybindings.py` | Key Bindings page |
 | `legacy/gui.py` | legacy Tkinter GUI (kept for reference) |
-| `assets/app_icon.ico` | branded RGB keyboard application and shortcut icon |
-| `assets/hydra10.ico` | legacy application icon |
-| `installer/PortronicsHydra10.iss` | Inno Setup Windows installer script |
+| `assets/app_icon.ico` | multi-size hybrid DIB+PNG (16..128 DIB + 256 PNG) app/shortcut icon |
+| `installer/PortronicsHydra10.iss` | Inno Setup Windows installer script (`v2.1.0`) |
 | `launchers/Launch Hydra 10 RGB.cmd` | console-free launcher |
-| `launchers/build_exe.bat` | PyInstaller standalone `.exe` build script |
+| `launchers/build_exe.bat` | icon generation + PyInstaller `.exe` + shortcut build script |
+| `tools/generate_icon.py` | generates Windows-compatible hybrid DIB+PNG `.ico` assets |
+| `tools/create_shortcut.ps1` | creates/updates repo and Desktop `.lnk` shortcuts |
+| `tools/refresh_icon_cache.ps1` | refreshes Windows Shell icon cache safely |
 | `tools/discover_hid.py` | read-only HID enumeration + descriptor parser |
 | `tools/dump_descriptor.py` | read-only report-descriptor dump |
 | `tools/snapshot.ps1` | records PnP/driver config locally |
-| `profiles/` | saved lighting profiles (created on first save) |
+| `profiles/` | saved lighting profiles (seeded with starter presets on first launch) |
 
 ---
 
@@ -92,15 +99,18 @@ Run `launchers\build_exe.bat` or execute:
 
 ```powershell
 python -m pip install pyinstaller
-python -m PyInstaller --noconfirm --clean --onefile --windowed ^
-  --name PortronicsHydra10 --icon assets\app_icon.ico ^
-  --add-data "assets;assets" --add-binary "hidapi.dll;." ^
-  --hidden-import hid --hidden-import PIL.ImageGrab --hidden-import numpy ^
-  --collect-all hid --collect-all soundcard gui_qt.py
+python tools\generate_icon.py
+python -m PyInstaller --noconfirm --clean PortronicsHydra10.spec
 ```
 
-The output is `dist/PortronicsHydra10.exe`. To build a Windows Start Menu +
-Desktop installer (`PortronicsHydra10-Setup.exe`), compile
+The output is `dist/PortronicsHydra10.exe`. To create/update the Desktop shortcut and refresh the Windows icon cache:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\create_shortcut.ps1 -Desktop
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\refresh_icon_cache.ps1
+```
+
+To build a Windows Start Menu + Desktop installer (`PortronicsHydra10-Setup.exe`), compile
 `installer/PortronicsHydra10.iss` with Inno Setup 6+.
 
 ---
@@ -255,7 +265,6 @@ python -m backend.rgb_controller --allow-write --effect rainbow --rate fast --se
   after a period with no key presses. Press any key to wake the board;
   `Fn + X` turns lighting off and `Fn + \` turns it on and cycles modes.
 - **Bluetooth** is not supported.
-
 ---
 
 ## Verification procedure
