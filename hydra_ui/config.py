@@ -53,7 +53,8 @@ class AppSettings:
     music_sensitivity: float = 1.15
     music_smoothing: float = 0.30
     music_floor: float = 0.16
-    music_palette: str = "base"
+    music_palette: str = "rainbow"
+    music_custom_colors: list[str] = field(default_factory=lambda: ["#ff3b30", "#7c5cfc", "#22d3ee"])
     reactive_enabled: bool = False
 
 

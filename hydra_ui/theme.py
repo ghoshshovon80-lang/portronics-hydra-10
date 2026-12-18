@@ -11,16 +11,16 @@ BASE_PALETTES: dict[str, dict[str, str]] = {
     "dark": {
         "bg": "#0F1115",
         "sidebar": "#12151B",
-        "panel": "#181B22",
-        "panel2": "#1F242E",
-        "border": "#2A2F3A",
-        "text": "#F3F5F9",
-        "muted": "#8B94A7",
-        "ok": "#22C55E",
+        "panel": "#171A21",
+        "panel2": "#1E222B",
+        "border": "#272C37",
+        "text": "#F4F6FA",
+        "muted": "#8E97AA",
+        "ok": "#34D399",
         "warn": "#F59E0B",
-        "danger": "#EF4444",
+        "danger": "#F87171",
         "input": "#12151B",
-        "hover": "#252B37",
+        "hover": "#242936",
         "shadow": "#000000",
     },
     "light": {
@@ -146,18 +146,18 @@ QLabel { background: transparent; }
 }
 
 #BadgeConnected {
-    background: $selection;
+    background: rgba(52, 211, 153, 0.12);
     color: $ok;
-    border: 1px solid $ok;
+    border: 1px solid rgba(52, 211, 153, 0.40);
     border-radius: 11px;
     padding: 3px 10px;
     font-size: 11px;
     font-weight: 600;
 }
 #BadgeDisconnected {
-    background: $panel2;
+    background: rgba(248, 113, 113, 0.12);
     color: $danger;
-    border: 1px solid $danger;
+    border: 1px solid rgba(248, 113, 113, 0.40);
     border-radius: 11px;
     padding: 3px 10px;
     font-size: 11px;

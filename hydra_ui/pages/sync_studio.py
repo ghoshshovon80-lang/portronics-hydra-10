@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QColorDialog,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -19,23 +21,31 @@ from PySide6.QtWidgets import (
 
 from backend import rgb_controller as core
 from hydra_ui.extras import SCREEN_ZONES, AudioReactive, ScreenSampler
+from hydra_ui.widgets.icons import SpinIconButton
 from hydra_ui.widgets.keyboard import KeyboardWidget
 
 MUSIC_PALETTE_OPTIONS = (
+    ("rainbow", "Full Rainbow Spectrum"),
+    ("fire", "Bass Fire / Lava"),
+    ("cyberpunk", "Cyberpunk / Synthwave"),
+    ("aurora", "Ocean Aurora"),
+    ("sunset", "Sunset Glow"),
+    ("matrix", "Emerald Matrix / Toxic"),
+    ("freq_split", "RGB Frequency Split (Bass·Mid·Treble)"),
+    ("mono", "Monochrome Beat Pulse"),
+    ("custom", "Custom Multi-Stop Picker"),
     ("base", "Sync with Active Base Color"),
-    ("cyberpunk", "Cyberpunk (Magenta · Violet · Cyan)"),
-    ("fire", "Inferno (Red · Orange · Gold)"),
-    ("aurora", "Aurora (Emerald · Cyan · Blue)"),
-    ("spectrum", "Spectrum Flow"),
-    ("mono", "Studio Monochrome"),
 )
 
 
 class SyncStudioPage(QWidget):
     activateScreenRequested = Signal()
     toggleMusicRequested = Signal()
+    refreshScreenRequested = Signal()
+    refreshMusicRequested = Signal()
     screenConfigChanged = Signal(str, int, float, float)     # zone, fps, sat, smooth
     musicConfigChanged = Signal(float, float, float, str)  # sens, smooth, floor, palette
+    musicCustomColorsChanged = Signal(list)                # [primary, secondary, peak]
 
     def __init__(
         self,
@@ -49,6 +59,8 @@ class SyncStudioPage(QWidget):
         self.engine = engine
         self.screen = screen
         self._syncing = False
+        self._tokens: dict[str, str] = {}
+        self._custom_colors: list[str] = list(state.music_custom_colors)
         self._build_ui()
 
         self._meter_timer = QTimer(self)
@@ -78,7 +90,7 @@ class SyncStudioPage(QWidget):
         tbox.setSpacing(1)
         title = QLabel("Sync Studio")
         title.setObjectName("PageTitle")
-        sub = QLabel("Local, zero-upload Ambilight Screen Sync & WASAPI Loopback Music Visualizer")
+        sub = QLabel("Local, zero-upload Ambilight Screen Sync & Always-Wake WASAPI Music Visualizer")
         sub.setObjectName("Muted")
         tbox.addWidget(title)
         tbox.addWidget(sub)
@@ -112,6 +124,7 @@ class SyncStudioPage(QWidget):
         lay.setSpacing(10)
 
         head = QHBoxLayout()
+        head.setSpacing(10)
         title = QLabel("Screen Sync (Ambilight)")
         title.setObjectName("SectionTitle")
         head.addWidget(title)
@@ -119,6 +132,11 @@ class SyncStudioPage(QWidget):
         self.screen_badge = QLabel("Win32 GDI Ready" if ScreenSampler.available() else "Unavailable")
         self.screen_badge.setObjectName("BadgeNeutral")
         head.addWidget(self.screen_badge)
+
+        self.screen_reset_btn = SpinIconButton(kind="reset", feedback_text="Reset!", size=30)
+        self.screen_reset_btn.setToolTip("Reset Screen Sync settings to defaults")
+        self.screen_reset_btn.clicked.connect(self.reset_screen_defaults)
+        head.addWidget(self.screen_reset_btn)
         lay.addLayout(head)
 
         desc = QLabel(
@@ -168,12 +186,20 @@ class SyncStudioPage(QWidget):
         lay.addWidget(self.sc_smooth_slider)
 
         lay.addStretch(1)
+        sc_actions = QHBoxLayout()
+        sc_actions.setSpacing(10)
         self.screen_btn = QPushButton("Activate Screen Sync")
         self.screen_btn.setProperty("role", "primary")
         self.screen_btn.setMinimumHeight(38)
         self.screen_btn.setEnabled(ScreenSampler.available())
         self.screen_btn.clicked.connect(self.activateScreenRequested)
-        lay.addWidget(self.screen_btn)
+        sc_actions.addWidget(self.screen_btn, 1)
+
+        self.screen_refresh_btn = SpinIconButton(kind="refresh", feedback_text="Refreshed!", size=38)
+        self.screen_refresh_btn.setToolTip("Refresh screen capture handle & clear cache")
+        self.screen_refresh_btn.clicked.connect(self.refreshScreenRequested)
+        sc_actions.addWidget(self.screen_refresh_btn)
+        lay.addLayout(sc_actions)
         return card
 
     def _build_music_card(self) -> QWidget:
@@ -184,6 +210,7 @@ class SyncStudioPage(QWidget):
         lay.setSpacing(10)
 
         head = QHBoxLayout()
+        head.setSpacing(10)
         title = QLabel("Music Sync (WASAPI Visualizer)")
         title.setObjectName("SectionTitle")
         head.addWidget(title)
@@ -191,9 +218,14 @@ class SyncStudioPage(QWidget):
         self.music_badge = QLabel("Audio Standby" if AudioReactive.available() else "Unavailable")
         self.music_badge.setObjectName("BadgeNeutral")
         head.addWidget(self.music_badge)
+
+        self.music_reset_btn = SpinIconButton(kind="reset", feedback_text="Reset!", size=30)
+        self.music_reset_btn.setToolTip("Reset Music Sync settings to defaults")
+        self.music_reset_btn.clicked.connect(self.reset_music_defaults)
+        head.addWidget(self.music_reset_btn)
         lay.addLayout(head)
 
-        self.audio_device_lbl = QLabel("Loopback: Default system output device (local FFT)")
+        self.audio_device_lbl = QLabel("Loopback: Default system output device (2048-FFT Log AGC)")
         self.audio_device_lbl.setObjectName("Faint")
         lay.addWidget(self.audio_device_lbl)
 
@@ -217,12 +249,36 @@ class SyncStudioPage(QWidget):
         p_row.addStretch(1)
         self.palette_combo = QComboBox()
         self.palette_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.palette_combo.setMinimumContentsLength(16)
+        self.palette_combo.setMinimumContentsLength(18)
         for key, label in MUSIC_PALETTE_OPTIONS:
             self.palette_combo.addItem(label, key)
         self.palette_combo.currentIndexChanged.connect(self._emit_music_cfg)
         p_row.addWidget(self.palette_combo, 1)
         lay.addLayout(p_row)
+
+        # Custom multi-stop picker row (shown when "custom" palette is selected)
+        self.custom_stops_row = QWidget()
+        cs_lay = QHBoxLayout(self.custom_stops_row)
+        cs_lay.setContentsMargins(0, 0, 0, 0)
+        cs_lay.setSpacing(8)
+        cs_lbl = QLabel("Custom Stops")
+        cs_lbl.setObjectName("Muted")
+        cs_lay.addWidget(cs_lbl)
+        cs_lay.addStretch(1)
+        self.custom_stop_btns: list[QPushButton] = []
+        for idx, stop_name in enumerate(("Primary", "Secondary", "Peak")):
+            lbl = QLabel(stop_name)
+            lbl.setObjectName("Faint")
+            cs_lay.addWidget(lbl)
+            btn = QPushButton()
+            btn.setProperty("role", "swatch")
+            btn.setFixedSize(40, 22)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(f"Pick {stop_name} color stop")
+            btn.clicked.connect(lambda _c=False, i=idx: self._pick_custom_stop(i))
+            self.custom_stop_btns.append(btn)
+            cs_lay.addWidget(btn)
+        lay.addWidget(self.custom_stops_row)
 
         self.sens_lbl = QLabel("1.15x")
         self.sens_lbl.setObjectName("Mono")
@@ -246,18 +302,26 @@ class SyncStudioPage(QWidget):
         self.floor_lbl.setObjectName("Mono")
         lay.addLayout(self._slider_head("Keep-Alive Ambient Floor", self.floor_lbl))
         self.floor_slider = QSlider(Qt.Horizontal)
-        self.floor_slider.setRange(5, 40)
+        self.floor_slider.setRange(10, 45)
         self.floor_slider.setValue(16)
         self.floor_slider.valueChanged.connect(self._emit_music_cfg)
         lay.addWidget(self.floor_slider)
 
         lay.addStretch(1)
+        mu_actions = QHBoxLayout()
+        mu_actions.setSpacing(10)
         self.music_btn = QPushButton("Enable && Activate Music Sync")
         self.music_btn.setProperty("role", "primary")
         self.music_btn.setMinimumHeight(38)
         self.music_btn.setEnabled(AudioReactive.available())
         self.music_btn.clicked.connect(self.toggleMusicRequested)
-        lay.addWidget(self.music_btn)
+        mu_actions.addWidget(self.music_btn, 1)
+
+        self.music_refresh_btn = SpinIconButton(kind="refresh", feedback_text="Refreshed!", size=38)
+        self.music_refresh_btn.setToolTip("Refresh WASAPI audio loopback endpoint")
+        self.music_refresh_btn.clicked.connect(self.refreshMusicRequested)
+        mu_actions.addWidget(self.music_refresh_btn)
+        lay.addLayout(mu_actions)
         return card
 
     @staticmethod
@@ -267,6 +331,20 @@ class SyncStudioPage(QWidget):
         row.addStretch(1)
         row.addWidget(val_lbl)
         return row
+
+    def _pick_custom_stop(self, idx: int):
+        cur = self._custom_colors[idx] if idx < len(self._custom_colors) else "#22d3ee"
+        c = QColorDialog.getColor(QColor(cur), self, "Select Custom Music Stop Color")
+        if c.isValid():
+            self._custom_colors[idx] = c.name()
+            self._refresh_custom_swatches()
+            self.musicCustomColorsChanged.emit(list(self._custom_colors))
+
+    def _refresh_custom_swatches(self):
+        border = self._tokens.get("border", "#2A2F3A")
+        for idx, btn in enumerate(self.custom_stop_btns):
+            col = self._custom_colors[idx] if idx < len(self._custom_colors) else "#22d3ee"
+            btn.setStyleSheet(f"background:{col}; border:1px solid {border}; border-radius:6px;")
 
     def _emit_screen_cfg(self):
         zone = str(self.zone_combo.currentData())
@@ -287,8 +365,34 @@ class SyncStudioPage(QWidget):
         self.sens_lbl.setText(f"{sens:.2f}x")
         self.mu_smooth_lbl.setText(f"{self.mu_smooth_slider.value()}%")
         self.floor_lbl.setText(f"{self.floor_slider.value()}%")
+        self.custom_stops_row.setVisible(pal == "custom")
         if not self._syncing:
             self.musicConfigChanged.emit(sens, smooth, floor, pal)
+
+    def reset_screen_defaults(self):
+        self._syncing = True
+        idx = self.zone_combo.findData("full")
+        if idx >= 0:
+            self.zone_combo.setCurrentIndex(idx)
+        self.fps_slider.setValue(30)
+        self.sat_slider.setValue(125)
+        self.sc_smooth_slider.setValue(35)
+        self._syncing = False
+        self._emit_screen_cfg()
+
+    def reset_music_defaults(self):
+        self._syncing = True
+        pidx = self.palette_combo.findData("rainbow")
+        if pidx >= 0:
+            self.palette_combo.setCurrentIndex(pidx)
+        self.sens_slider.setValue(115)
+        self.mu_smooth_slider.setValue(30)
+        self.floor_slider.setValue(16)
+        self._custom_colors = ["#ff3b30", "#7c5cfc", "#22d3ee"]
+        self._syncing = False
+        self._refresh_custom_swatches()
+        self._emit_music_cfg()
+        self.musicCustomColorsChanged.emit(list(self._custom_colors))
 
     def apply_settings(
         self,
@@ -300,6 +404,7 @@ class SyncStudioPage(QWidget):
         mu_smooth: float,
         floor: float,
         palette: str,
+        custom_colors: list[str] | None = None,
     ):
         self._syncing = True
         idx = self.zone_combo.findData(zone)
@@ -310,11 +415,14 @@ class SyncStudioPage(QWidget):
         self.sc_smooth_slider.setValue(int(round(sc_smooth * 100)))
         self.sens_slider.setValue(int(round(sens * 100)))
         self.mu_smooth_slider.setValue(int(round(mu_smooth * 100)))
-        self.floor_slider.setValue(int(round(floor * 100)))
+        self.floor_slider.setValue(max(10, int(round(floor * 100))))
+        if custom_colors and len(custom_colors) == 3:
+            self._custom_colors = list(custom_colors)
         pidx = self.palette_combo.findData(palette)
         if pidx >= 0:
             self.palette_combo.setCurrentIndex(pidx)
         self._syncing = False
+        self._refresh_custom_swatches()
         self._emit_screen_cfg()
         self._emit_music_cfg()
 
@@ -339,7 +447,7 @@ class SyncStudioPage(QWidget):
             self.music_badge.setText("Audio Standby" if AudioReactive.available() else "Unavailable")
             self.music_badge.setObjectName("BadgeNeutral")
             self.music_btn.setText("Enable && Activate Music Sync")
-            self.audio_device_lbl.setText("Loopback: Default system output device (local FFT)")
+            self.audio_device_lbl.setText("Loopback: Default system output device (2048-FFT Log AGC)")
         self.music_badge.style().unpolish(self.music_badge)
         self.music_badge.style().polish(self.music_badge)
 
@@ -350,4 +458,13 @@ class SyncStudioPage(QWidget):
             bar.setValue(int(max(0.0, min(1.0, getattr(self.state, key))) * 100))
 
     def apply_palette(self, tokens: dict[str, str]):
+        self._tokens = tokens
         self.keyboard.set_palette(tokens)
+        for btn in (
+            self.screen_refresh_btn,
+            self.screen_reset_btn,
+            self.music_refresh_btn,
+            self.music_reset_btn,
+        ):
+            btn.set_palette_tokens(tokens)
+        self._refresh_custom_swatches()

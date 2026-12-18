@@ -131,6 +131,7 @@ def state_to_dict(state: core.LightingState) -> dict:
         "breath_curve": state.breath_curve,
         "music_palette": state.music_palette,
         "music_floor": state.music_floor,
+        "music_custom_colors": list(state.music_custom_colors),
         "sysmon_metric": state.sysmon_metric,
         "reactive_mode": state.reactive_mode,
         "per_key": {str(k): v for k, v in state.per_key.items()},
@@ -211,6 +212,9 @@ def apply_data(data: dict, state: core.LightingState):
     state.breath_curve = curve if curve in ("sine", "ease", "triangle") else "sine"
     state.music_palette = str(data.get("music_palette", state.music_palette))
     state.music_floor = max(0.05, min(0.45, float(data.get("music_floor", state.music_floor))))
+    custom_c = data.get("music_custom_colors")
+    if isinstance(custom_c, list) and len(custom_c) == 3:
+        state.music_custom_colors = (str(custom_c[0]), str(custom_c[1]), str(custom_c[2]))
     state.sysmon_metric = str(data.get("sysmon_metric", state.sysmon_metric))
     state.reactive_mode = str(data.get("reactive_mode", state.reactive_mode))
 

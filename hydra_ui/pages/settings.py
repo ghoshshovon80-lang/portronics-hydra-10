@@ -26,23 +26,28 @@ from backend import rgb_controller as core
 from hydra_ui import config
 from hydra_ui.hotkeys import HOTKEY_MODES
 from hydra_ui.updater import UpdateCheckerThread
+from hydra_ui.widgets.icons import SpinIconButton
 from hydra_ui.widgets.toggle_switch import ToggleSwitch
 
 
-def _card(title: str) -> tuple[QFrame, QVBoxLayout]:
+def _card(title: str) -> tuple[QFrame, QVBoxLayout, QHBoxLayout]:
     card = QFrame()
     card.setObjectName("Card")
     lay = QVBoxLayout(card)
     lay.setContentsMargins(16, 14, 16, 14)
     lay.setSpacing(10)
+    head = QHBoxLayout()
     lbl = QLabel(title)
     lbl.setObjectName("SectionTitle")
-    lay.addWidget(lbl)
-    return card, lay
+    head.addWidget(lbl)
+    head.addStretch(1)
+    lay.addLayout(head)
+    return card, lay, head
 
 
 class SettingsPage(QWidget):
     reconnectRequested = Signal()
+    refreshHardwareRequested = Signal()
     rateChanged = Signal(str)
     wiredOrderChanged = Signal(str)
     disconnectHotkeyChanged = Signal(str)
@@ -104,11 +109,23 @@ class SettingsPage(QWidget):
         col.setSpacing(12)
 
         # Hardware & Connection
-        card, inner = _card("Hardware & HID Transport")
+        card, inner, hw_head = _card("Hardware & HID Transport")
+        self.hw_reset_btn = SpinIconButton(kind="reset", feedback_text="Reset!", size=30)
+        self.hw_reset_btn.setToolTip("Reset hardware transport settings to defaults")
+        self.hw_reset_btn.clicked.connect(self.reset_hardware_defaults)
+        hw_head.addWidget(self.hw_reset_btn)
+
+        conn_row = QHBoxLayout()
+        conn_row.setSpacing(10)
         self.conn_status = QLabel("Looking for Hydra 10…")
         self.conn_status.setObjectName("Muted")
         self.conn_status.setWordWrap(True)
-        inner.addWidget(self.conn_status)
+        conn_row.addWidget(self.conn_status, 1)
+        self.hw_refresh_btn = SpinIconButton(kind="refresh", feedback_text="Refreshed!", size=32)
+        self.hw_refresh_btn.setToolTip("Re-initialize HID device handles & restart stream")
+        self.hw_refresh_btn.clicked.connect(self.refreshHardwareRequested)
+        conn_row.addWidget(self.hw_refresh_btn)
+        inner.addLayout(conn_row)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
@@ -153,18 +170,10 @@ class SettingsPage(QWidget):
         )
         r_hk.addWidget(self.hotkey_combo, 1)
         inner.addLayout(r_hk)
-
-        btn_row = QHBoxLayout()
-        self.reconnect_btn = QPushButton("Rescan / Reconnect HID")
-        self.reconnect_btn.setProperty("role", "primary")
-        self.reconnect_btn.clicked.connect(self.reconnectRequested)
-        btn_row.addWidget(self.reconnect_btn)
-        btn_row.addStretch(1)
-        inner.addLayout(btn_row)
         col.addWidget(card)
 
         # Diagnostics
-        diag, dlay = _card("Stream Diagnostics")
+        diag, dlay, _ = _card("Stream Diagnostics")
         dgrid = QGridLayout()
         dgrid.setHorizontalSpacing(14)
         dgrid.setVerticalSpacing(5)
@@ -176,7 +185,7 @@ class SettingsPage(QWidget):
         col.addWidget(diag)
 
         # Safety card
-        safety, slay = _card("Protocol Safety Model")
+        safety, slay, _ = _card("Protocol Safety Model")
         s_txt = QLabel(
             "Transient live-stream only: cmd 0x08 on 520-byte feature report 0x06 (USB Wired 258A:010C) "
             "and cmd 0x88 on 19-byte output report 0x13 (2.4 GHz 3554:FA09). Non-volatile flash command 0x04 "
@@ -193,7 +202,11 @@ class SettingsPage(QWidget):
         col.setSpacing(12)
 
         # Appearance & Startup
-        ui_card, ul = _card("Appearance & Windows Startup")
+        ui_card, ul, ui_head = _card("Appearance & Windows Startup")
+        self.ui_reset_btn = SpinIconButton(kind="reset", feedback_text="Reset!", size=30)
+        self.ui_reset_btn.setToolTip("Reset appearance & startup settings to defaults")
+        self.ui_reset_btn.clicked.connect(self.reset_appearance_defaults)
+        ui_head.addWidget(self.ui_reset_btn)
 
         r_th = QHBoxLayout()
         r_th.addWidget(QLabel("UI Theme"))
@@ -256,7 +269,7 @@ class SettingsPage(QWidget):
         col.addWidget(ui_card)
 
         # Updates & Backup
-        upd_card, udl = _card("Updates & Configuration Backup")
+        upd_card, udl, _ = _card("Updates & Configuration Backup")
         ver_row = QHBoxLayout()
         ver_lbl = QLabel(f"Installed Version:  v{config.APP_VERSION}")
         ver_lbl.setObjectName("DeviceName")
@@ -417,6 +430,38 @@ class SettingsPage(QWidget):
         self.stat_fps.setText("—" if fps is None else f"{fps:.1f}")
         self.stat_error.setText(last_error or "none")
 
+    def reset_hardware_defaults(self):
+        self._syncing = True
+        for combo, val in (
+            (self.rate_combo, "safe"),
+            (self.wired_order, "RGB"),
+            (self.hotkey_combo, "fn_esc"),
+        ):
+            idx = combo.findData(val)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        self._syncing = False
+        self.rateChanged.emit("safe")
+        self.wiredOrderChanged.emit("RGB")
+        self.disconnectHotkeyChanged.emit("fn_esc")
+
+    def reset_appearance_defaults(self):
+        self._syncing = True
+        idx = self.theme_combo.findData("dark")
+        if idx >= 0:
+            self.theme_combo.setCurrentIndex(idx)
+        self.accent_sync_toggle.setChecked(True)
+        self.cfg.custom_accent = "#22d3ee"
+        self.startup_toggle.setChecked(False)
+        self.minimized_toggle.setChecked(False)
+        self.autostart_rgb_toggle.setChecked(False)
+        self._syncing = False
+        self._update_accent_swatch()
+        self.themeChanged.emit("dark")
+        self.accentSyncChanged.emit(True, "#22d3ee")
+        self.startupChanged.emit(False, False)
+        self.autoStartRgbChanged.emit(False)
+
     def apply_palette(self, tokens: dict[str, str]):
         self._tokens = tokens
         for sw in (
@@ -426,4 +471,6 @@ class SettingsPage(QWidget):
             self.autostart_rgb_toggle,
         ):
             sw.set_palette_colors(tokens["accent"], tokens["border"], tokens["text"])
+        for btn in (self.hw_refresh_btn, self.hw_reset_btn, self.ui_reset_btn):
+            btn.set_palette_tokens(tokens)
         self._update_accent_swatch()

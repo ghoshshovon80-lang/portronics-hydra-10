@@ -36,6 +36,7 @@ from hydra_ui.pages.settings import SettingsPage
 from hydra_ui.pages.sync_studio import SyncStudioPage
 from hydra_ui.profiles import resource_path
 from hydra_ui.theme import apply_theme
+from hydra_ui.widgets.icons import SpinIconButton
 
 
 def load_app_icon() -> QIcon:
@@ -105,6 +106,8 @@ class MainWindow(QMainWindow):
         self.state.wired_order = self.cfg.wired_order
         self.state.music_floor = self.cfg.music_floor
         self.state.music_palette = self.cfg.music_palette
+        if len(self.cfg.music_custom_colors) == 3:
+            self.state.music_custom_colors = tuple(self.cfg.music_custom_colors)  # type: ignore[assignment]
 
         self.screen = ScreenSampler()
         self.screen.configure(
@@ -325,6 +328,10 @@ class MainWindow(QMainWindow):
         self.side_conn_lbl = QLabel("Searching…")
         self.side_conn_lbl.setObjectName("SectionTitle")
         dot_row.addWidget(self.side_conn_lbl, 1)
+        self.side_refresh_btn = SpinIconButton(kind="refresh", feedback_text="Refreshed!", size=26)
+        self.side_refresh_btn.setToolTip("Refresh HID device, audio loopback & screen capture")
+        self.side_refresh_btn.clicked.connect(self._refresh_all)
+        dot_row.addWidget(self.side_refresh_btn)
         dc_lay.addLayout(dot_row)
 
         self.side_sub_lbl = QLabel("VID 258A / 3554")
@@ -386,11 +393,15 @@ class MainWindow(QMainWindow):
             self.cfg.music_smoothing,
             self.cfg.music_floor,
             self.cfg.music_palette,
+            self.cfg.music_custom_colors,
         )
         self.sync_page.activateScreenRequested.connect(lambda: self.select_effect("screen"))
         self.sync_page.toggleMusicRequested.connect(self._toggle_music)
+        self.sync_page.refreshScreenRequested.connect(self._refresh_screen)
+        self.sync_page.refreshMusicRequested.connect(self._refresh_music)
         self.sync_page.screenConfigChanged.connect(self._on_screen_cfg)
         self.sync_page.musicConfigChanged.connect(self._on_music_cfg)
+        self.sync_page.musicCustomColorsChanged.connect(self._on_music_custom_colors)
 
         # Profiles & Automation
         self.profiles_page.apply_settings(
@@ -407,6 +418,7 @@ class MainWindow(QMainWindow):
 
         # Settings & Updates
         self.settings_page.reconnectRequested.connect(self.discover)
+        self.settings_page.refreshHardwareRequested.connect(self._refresh_hardware)
         self.settings_page.rateChanged.connect(self._set_rate)
         self.settings_page.wiredOrderChanged.connect(self._set_wired_order)
         self.settings_page.disconnectHotkeyChanged.connect(self._on_hotkey_changed)
@@ -435,6 +447,7 @@ class MainWindow(QMainWindow):
         tokens = apply_theme(QApplication.instance(), self.cfg.theme, accent)
         self._tokens = tokens
         self.mini.set_palette(tokens)
+        self.side_refresh_btn.set_palette_tokens(tokens)
         self.dashboard_page.apply_palette(tokens)
         self.lighting_page.apply_palette(tokens)
         self.sync_page.apply_palette(tokens)
@@ -561,6 +574,7 @@ class MainWindow(QMainWindow):
             audio.configure(sensitivity=self.cfg.music_sensitivity, smoothing=self.cfg.music_smoothing)
             audio.start()
             self.audio = audio
+            self._sync_idle_suppression()
             self.sync_page.update_status(True, audio.device_name)
             return True
         except Exception as exc:
@@ -590,6 +604,35 @@ class MainWindow(QMainWindow):
             if self.enable_audio():
                 self.select_effect("music")
 
+    def _refresh_screen(self):
+        self.screen.reinitialize()
+        self.status_left.setText("Screen Sync GDI capture re-initialized")
+
+    def _refresh_music(self):
+        if self.audio is not None and self.audio.running:
+            try:
+                self.audio.restart()
+                self.sync_page.update_status(True, self.audio.device_name)
+                self.status_left.setText(f"Audio loopback refreshed ({self.audio.device_name})")
+            except Exception as exc:
+                QMessageBox.warning(self, "Audio Refresh Failed", str(exc))
+        elif self.state.effect == "music":
+            self.enable_audio(silent=True)
+
+    def _refresh_hardware(self):
+        was_streaming = self.controller is not None
+        self.discover(resume_stream=was_streaming)
+
+    def _refresh_all(self):
+        self._refresh_screen()
+        if self.audio is not None and self.audio.running:
+            try:
+                self.audio.restart()
+                self.sync_page.update_status(True, self.audio.device_name)
+            except Exception:
+                pass
+        self._refresh_hardware()
+
     def _on_screen_cfg(self, zone: str, fps: int, sat: float, smooth: float):
         self.cfg.screen_zone = zone
         self.cfg.screen_fps = fps
@@ -608,6 +651,12 @@ class MainWindow(QMainWindow):
         self.state.music_palette = palette
         if self.audio is not None:
             self.audio.configure(sensitivity=sens, smoothing=smooth)
+
+    def _on_music_custom_colors(self, colors: list[str]):
+        if len(colors) == 3:
+            self.cfg.music_custom_colors = list(colors)
+            self.state.music_custom_colors = (colors[0], colors[1], colors[2])
+            config.save_settings(self.cfg)
 
     # ------------------------------------------------------------------
     # Per-App Auto-Switch & Idle Monitor
@@ -838,6 +887,7 @@ class MainWindow(QMainWindow):
             self._last_fps_time = time.perf_counter()
             self._fps = None
             self._disconnect_watcher.set_armed(True)
+            self._sync_idle_suppression()
             self.side_stream_btn.setText("Pause Software RGB")
             self.dashboard_page.set_streaming(True, self.device_ok)
             if self.receiver_info.is_wired:

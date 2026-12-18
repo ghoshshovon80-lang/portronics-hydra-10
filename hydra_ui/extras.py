@@ -234,6 +234,16 @@ class ScreenSampler:
                 self._gdi.close()
                 self._gdi = None
 
+    def reinitialize(self) -> None:
+        """Re-initialize GDI grabber handle and clear cached frames."""
+        with self._lock:
+            if self._gdi is not None:
+                self._gdi.close()
+                self._gdi = None
+            self._gdi_failed = sys.platform != "win32"
+            self._cache = []
+            self._t = 0.0
+
     def sample(self) -> list[tuple[int, int, int]]:
         with self._lock:
             now = time.perf_counter()
@@ -292,7 +302,7 @@ class AudioReactive:
 
     SAMPLE_RATE = 44100
     BLOCK_FRAMES = 512
-    FFT_FRAMES = 1024
+    FFT_FRAMES = 2048
 
     def __init__(self, state: core.LightingState):
         self.state = state
@@ -322,8 +332,13 @@ class AudioReactive:
             self.smoothing = max(0.08, min(0.88, float(smoothing)))
 
     def _smooth(self, prev: float, target: float) -> float:
-        alpha = 0.78 if target > prev else max(0.10, 1.0 - self.smoothing)
+        alpha = 0.84 if target > prev else max(0.09, 1.0 - self.smoothing)
         return prev + alpha * (target - prev)
+
+    def restart(self) -> None:
+        """Re-initialize the WASAPI loopback capture on the fly."""
+        self.stop()
+        self.start()
 
     def start(self):
         if self.running:
@@ -338,103 +353,158 @@ class AudioReactive:
 
         window = np.hanning(self.FFT_FRAMES).astype(np.float32)
         freqs = np.fft.rfftfreq(self.FFT_FRAMES, 1.0 / self.SAMPLE_RATE)
-        bass_idx = np.flatnonzero((freqs >= 20) & (freqs < 200))
-        mid_idx = np.flatnonzero((freqs >= 200) & (freqs < 2000))
-        treble_idx = np.flatnonzero((freqs >= 2000) & (freqs < 12000))
+        # Logarithmic sub-band binning (12 perceptually spaced bands: 4 bass, 4 mid, 4 treble)
+        bass_edges = np.geomspace(20.0, 210.0, 5)
+        mid_edges = np.geomspace(210.0, 2200.0, 5)
+        treb_edges = np.geomspace(2200.0, 12000.0, 5)
 
-        def _band_rms(spec: np.ndarray, idx: np.ndarray) -> float:
-            if len(idx) == 0:
+        def _make_subbands(edges: np.ndarray) -> list[np.ndarray]:
+            bands: list[np.ndarray] = []
+            for i in range(len(edges) - 1):
+                idx = np.flatnonzero((freqs >= edges[i]) & (freqs < edges[i + 1]))
+                if len(idx) > 0:
+                    bands.append(idx)
+            return bands
+
+        bass_bands = _make_subbands(bass_edges)
+        mid_bands = _make_subbands(mid_edges)
+        treb_bands = _make_subbands(treb_edges)
+
+        def _log_band_energy(spec: np.ndarray, bands: list[np.ndarray]) -> float:
+            if not bands:
                 return 0.0
-            vals = spec[idx]
-            return float(np.sqrt(np.mean(vals * vals)))
+            vals = [float(np.sqrt(np.mean(spec[idx] * spec[idx]))) for idx in bands]
+            return 0.60 * (sum(vals) / len(vals)) + 0.40 * max(vals)
 
         def _safe_f(val: float) -> float:
             return float(val) if math.isfinite(val) else 0.0
 
         def run():
+            com_init = False
+            if sys.platform == "win32":
+                try:
+                    ctypes.windll.ole32.CoInitializeEx(None, 0)
+                    com_init = True
+                except Exception:
+                    pass
+
             ring = np.zeros(self.FFT_FRAMES, dtype=np.float32)
             lvl = bass = mid = treble = 0.0
-            rms_peak = 0.08
-            bass_peak = 18.0
-            mid_peak = 12.0
-            treble_peak = 7.0
+            # AGC running envelopes (low starting floors adapt smoothly to any track volume)
+            rms_agc = 0.022
+            bass_agc = 3.5
+            mid_agc = 2.2
+            treble_agc = 1.2
             bass_avg = 0.0
 
-            while not self._stop.is_set():
-                try:
-                    cur_spk = sc.default_speaker()
-                    cur_mic = sc.get_microphone(id=str(cur_spk.name), include_loopback=True)
-                    self.device_name = str(cur_spk.name)
-                    with cur_mic.recorder(samplerate=self.SAMPLE_RATE, channels=2) as rec:
-                        while not self._stop.is_set():
-                            data = rec.record(numframes=self.BLOCK_FRAMES)
-                            if data is None or len(data) == 0:
-                                # Empty buffer during silence/track switch: decay cleanly without NaN
-                                lvl = self._smooth(lvl, 0.0)
-                                bass = self._smooth(bass, 0.0)
-                                mid = self._smooth(mid, 0.0)
-                                treble = self._smooth(treble, 0.0)
-                                self.state.level = lvl
-                                self.state.bass = bass
-                                self.state.mid = mid
-                                self.state.treble = treble
-                                self._stop.wait(0.015)
-                                continue
+            try:
+                while not self._stop.is_set():
+                    try:
+                        cur_spk = sc.default_speaker()
+                        cur_name = str(cur_spk.name)
+                        cur_mic = sc.get_microphone(id=cur_name, include_loopback=True)
+                        self.device_name = cur_name
+                        last_dev_check = time.monotonic()
 
-                            mono = data.mean(axis=1).astype(np.float32, copy=False)
-                            if not np.isfinite(mono).all():
-                                mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
-                            hop = len(mono)
-                            if hop == 0:
-                                continue
-                            if hop >= self.FFT_FRAMES:
-                                ring[:] = mono[-self.FFT_FRAMES:]
-                            else:
-                                ring[:-hop] = ring[hop:]
-                                ring[-hop:] = mono
+                        with cur_mic.recorder(samplerate=self.SAMPLE_RATE, channels=2) as rec:
+                            while not self._stop.is_set():
+                                now_m = time.monotonic()
+                                if now_m - last_dev_check >= 2.0:
+                                    last_dev_check = now_m
+                                    try:
+                                        if str(sc.default_speaker().name) != cur_name:
+                                            break  # Re-attach to new default playback device
+                                    except Exception:
+                                        pass
 
-                            rms = _safe_f(float(np.sqrt(np.mean(mono * mono))))
-                            rms_peak = max(0.06, rms_peak * 0.994, rms)
-                            spec = np.abs(np.fft.rfft(ring * window))
+                                data = rec.record(numframes=self.BLOCK_FRAMES)
+                                if data is None or len(data) == 0:
+                                    lvl = self._smooth(lvl, 0.0)
+                                    bass = self._smooth(bass, 0.0)
+                                    mid = self._smooth(mid, 0.0)
+                                    treble = self._smooth(treble, 0.0)
+                                    self.state.level = lvl
+                                    self.state.bass = bass
+                                    self.state.mid = mid
+                                    self.state.treble = treble
+                                    self.state.music_last_ts = time.monotonic()
+                                    self._stop.wait(0.015)
+                                    continue
 
-                            raw_b = _safe_f(_band_rms(spec, bass_idx))
-                            raw_m = _safe_f(_band_rms(spec, mid_idx))
-                            raw_t = _safe_f(_band_rms(spec, treble_idx))
+                                mono = data.mean(axis=1).astype(np.float32, copy=False)
+                                if not np.isfinite(mono).all():
+                                    mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
+                                hop = len(mono)
+                                if hop == 0:
+                                    continue
+                                if hop >= self.FFT_FRAMES:
+                                    ring[:] = mono[-self.FFT_FRAMES:]
+                                else:
+                                    ring[:-hop] = ring[hop:]
+                                    ring[-hop:] = mono
 
-                            bass_peak = max(14.0, bass_peak * 0.994, raw_b)
-                            mid_peak = max(9.0, mid_peak * 0.994, raw_m)
-                            treble_peak = max(5.5, treble_peak * 0.994, raw_t)
+                                rms = _safe_f(float(np.sqrt(np.mean(mono * mono))))
+                                if rms < 0.0010:
+                                    lvl = self._smooth(lvl, 0.0)
+                                    bass = self._smooth(bass, 0.0)
+                                    mid = self._smooth(mid, 0.0)
+                                    treble = self._smooth(treble, 0.0)
+                                    self.state.level = lvl
+                                    self.state.bass = bass
+                                    self.state.mid = mid
+                                    self.state.treble = treble
+                                    self.state.music_last_ts = time.monotonic()
+                                    continue
 
-                            sens = self.sensitivity
-                            nb = min(1.0, max(0.0, (raw_b / bass_peak) * sens))
-                            nm = min(1.0, max(0.0, (raw_m / mid_peak) * sens))
-                            nt = min(1.0, max(0.0, (raw_t / treble_peak) * sens))
+                                # Fast-attack / medium-decay AGC adapts to both quiet and loud songs
+                                rms_agc = max(0.010, rms if rms > rms_agc else rms_agc * 0.990 + rms * 0.010)
+                                spec = np.abs(np.fft.rfft(ring * window))
 
-                            bass_avg = bass_avg * 0.90 + nb * 0.10
-                            beat_boost = max(0.0, (nb - bass_avg) * 1.6)
-                            nb = min(1.0, nb + beat_boost * 0.45)
-                            nlvl = min(1.0, max(0.0, max((rms / rms_peak) * sens, nb * 0.85)))
+                                raw_b = _safe_f(_log_band_energy(spec, bass_bands))
+                                raw_m = _safe_f(_log_band_energy(spec, mid_bands))
+                                raw_t = _safe_f(_log_band_energy(spec, treb_bands))
 
-                            lvl = self._smooth(lvl, nlvl)
-                            bass = self._smooth(bass, nb)
-                            mid = self._smooth(mid, nm)
-                            treble = self._smooth(treble, nt)
+                                bass_agc = max(1.8, raw_b if raw_b > bass_agc else bass_agc * 0.990 + raw_b * 0.010)
+                                mid_agc = max(1.1, raw_m if raw_m > mid_agc else mid_agc * 0.990 + raw_m * 0.010)
+                                treble_agc = max(0.65, raw_t if raw_t > treble_agc else treble_agc * 0.990 + raw_t * 0.010)
 
-                            self.state.level = _safe_f(lvl)
-                            self.state.bass = _safe_f(bass)
-                            self.state.mid = _safe_f(mid)
-                            self.state.treble = _safe_f(treble)
-                except Exception:
-                    lvl = self._smooth(lvl, 0.0)
-                    bass = self._smooth(bass, 0.0)
-                    mid = self._smooth(mid, 0.0)
-                    treble = self._smooth(treble, 0.0)
-                    self.state.level = lvl
-                    self.state.bass = bass
-                    self.state.mid = mid
-                    self.state.treble = treble
-                    if not self._stop.is_set():
-                        self._stop.wait(0.25)
+                                sens = self.sensitivity
+                                nb = min(1.0, max(0.0, (raw_b / bass_agc) * sens)) ** 0.78
+                                nm = min(1.0, max(0.0, (raw_m / mid_agc) * sens)) ** 0.78
+                                nt = min(1.0, max(0.0, (raw_t / treble_agc) * sens)) ** 0.78
+
+                                bass_avg = bass_avg * 0.86 + nb * 0.14
+                                beat_boost = max(0.0, (nb - bass_avg) * 1.8)
+                                nb = min(1.0, nb + beat_boost * 0.52)
+                                nlvl = min(1.0, max(0.0, max(((rms / rms_agc) * sens) ** 0.80, nb * 0.88)))
+
+                                lvl = self._smooth(lvl, nlvl)
+                                bass = self._smooth(bass, nb)
+                                mid = self._smooth(mid, nm)
+                                treble = self._smooth(treble, nt)
+
+                                self.state.level = _safe_f(lvl)
+                                self.state.bass = _safe_f(bass)
+                                self.state.mid = _safe_f(mid)
+                                self.state.treble = _safe_f(treble)
+                                self.state.music_last_ts = time.monotonic()
+                    except Exception:
+                        lvl = self._smooth(lvl, 0.0)
+                        bass = self._smooth(bass, 0.0)
+                        mid = self._smooth(mid, 0.0)
+                        treble = self._smooth(treble, 0.0)
+                        self.state.level = lvl
+                        self.state.bass = bass
+                        self.state.mid = mid
+                        self.state.treble = treble
+                        if not self._stop.is_set():
+                            self._stop.wait(0.25)
+            finally:
+                if com_init and sys.platform == "win32":
+                    try:
+                        ctypes.windll.ole32.CoUninitialize()
+                    except Exception:
+                        pass
 
         self._thread = threading.Thread(target=run, daemon=True, name="hydra-audio")
         self._thread.start()

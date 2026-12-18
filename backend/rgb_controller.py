@@ -383,14 +383,62 @@ EFFECTS = (
     "music",
 )
 
-MUSIC_PALETTES: dict[str, tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = {
-    "cyberpunk": ((244, 63, 180), (139, 92, 246), (34, 211, 238)),
-    "fire": ((239, 68, 68), (249, 115, 22), (250, 204, 21)),
-    "aurora": ((16, 185, 129), (34, 211, 238), (59, 130, 246)),
-    "mono": ((225, 232, 245), (240, 245, 255), (255, 255, 255)),
+MUSIC_PALETTE_STOPS: dict[str, tuple[tuple[int, int, int], ...]] = {
+    "rainbow": (
+        (255, 24, 24),    # Red
+        (255, 120, 0),    # Orange
+        (255, 225, 0),    # Yellow
+        (20, 240, 70),    # Green
+        (0, 225, 255),    # Cyan
+        (35, 95, 255),    # Blue
+        (175, 40, 255),   # Violet
+        (255, 24, 24),    # Wrap back to Red cleanly
+    ),
+    "fire": (
+        (215, 12, 12),    # Deep Red
+        (255, 88, 0),     # Bright Orange
+        (255, 185, 10),   # Amber
+        (255, 235, 45),   # Golden Yellow
+    ),
+    "cyberpunk": (
+        (255, 20, 150),   # Hot Magenta
+        (145, 45, 255),   # Deep Violet
+        (0, 230, 255),    # Electric Cyan
+        (245, 245, 35),   # Acid Yellow
+        (255, 20, 150),   # Loop
+    ),
+    "aurora": (
+        (16, 225, 125),   # Emerald Green
+        (0, 235, 200),    # Aqua
+        (0, 205, 255),    # Cyan
+        (35, 90, 255),    # Deep Blue
+        (160, 65, 255),   # Violet
+        (16, 225, 125),   # Loop
+    ),
+    "sunset": (
+        (230, 22, 55),    # Crimson
+        (255, 92, 65),    # Coral
+        (255, 155, 12),   # Amber
+        (255, 215, 40),   # Gold
+        (165, 70, 235),   # Soft Purple
+        (230, 22, 55),    # Loop
+    ),
+    "matrix": (
+        (15, 145, 45),    # Deep Emerald
+        (135, 255, 20),   # Bright Lime
+        (20, 255, 90),    # Neon Green
+        (0, 225, 185),    # Teal
+        (230, 255, 240),  # White peak flash
+    ),
+    "mono": (
+        (160, 215, 255),  # Ice Blue
+        (225, 240, 255),  # Cool White
+        (255, 255, 255),  # Pure White
+    ),
 }
 
 _SYSMON_METER_LEDS = (7, 13, 19, 25, 31, 37, 43, 49, 55, 61, 67, 73)  # keys 1..=
+_SYSMON_METER_INDEX = {led: idx for idx, led in enumerate(_SYSMON_METER_LEDS)}
 
 
 def _lerp_rgb(
@@ -402,6 +450,39 @@ def _lerp_rgb(
         int(round(a[1] + (b[1] - a[1]) * t)),
         int(round(a[2] + (b[2] - a[2]) * t)),
     )
+
+
+def _gradient_sample(stops: tuple[tuple[int, int, int], ...], t: float) -> tuple[int, int, int]:
+    """Smoothly interpolate across an arbitrary list of RGB color stops."""
+    if not stops:
+        return (34, 211, 238)
+    if len(stops) == 1:
+        return stops[0]
+    t = max(0.0, min(1.0, t))
+    scaled = t * (len(stops) - 1)
+    idx = min(len(stops) - 2, int(scaled))
+    frac = scaled - idx
+    return _lerp_rgb(stops[idx], stops[idx + 1], frac)
+
+
+def _scale_led_rgb(
+    rgb: tuple[int, int, int], energy: float, bk: float, floor: float
+) -> tuple[int, int, int]:
+    """Gamma-balanced RGB scaling that preserves hue vibrancy and never outputs black when bk > 0."""
+    e = max(floor, min(1.0, energy))
+    # Gentle LED perceptual gamma keeps mid/low beats colorful while punching highs
+    k = bk * (e ** 1.18)
+    r = int(round(rgb[0] * k))
+    g = int(round(rgb[1] * k))
+    b = int(round(rgb[2] * k))
+    if bk > 0.01 and r == 0 and g == 0 and b == 0:
+        min_k = bk * max(0.08, floor)
+        r = max(1, int(round(rgb[0] * min_k))) if rgb[0] else 0
+        g = max(1, int(round(rgb[1] * min_k))) if rgb[1] else 0
+        b = max(1, int(round(rgb[2] * min_k))) if rgb[2] else 0
+        if r == 0 and g == 0 and b == 0:
+            return (2, 4, 6)
+    return (r, g, b)
 
 
 def _safe_unit(val: float) -> float:
@@ -447,8 +528,10 @@ class LightingState:
     bass: float = 0.0
     mid: float = 0.0
     treble: float = 0.0
-    music_palette: str = "base"
+    music_palette: str = "rainbow"
     music_floor: float = 0.16
+    music_custom_colors: tuple[str, str, str] = ("#ff3b30", "#7c5cfc", "#22d3ee")
+    music_last_ts: float = 0.0
     # system monitor values written by SystemMonitorWorker
     sysmon_load: float = 0.0
     sysmon_temp: float | None = None
@@ -513,49 +596,96 @@ class EffectEngine:
             bass = _safe_unit(state.bass)
             mid = _safe_unit(state.mid)
             treble = _safe_unit(state.treble)
-            floor = max(0.08, min(0.45, float(state.music_floor) if math.isfinite(state.music_floor) else 0.16))
-            # Subtle breathing shimmer keeps ambient floor alive during silent pauses
-            shimmer = 0.90 + 0.10 * math.sin(t_ms * 0.0022)
+            # If audio thread stalled/paused >0.45s without fresh samples, decay gracefully to ambient floor
+            if state.music_last_ts > 0.0:
+                stale_s = time.monotonic() - state.music_last_ts
+                if stale_s > 0.45:
+                    fade = max(0.0, 1.0 - (stale_s - 0.45) * 1.2)
+                    level *= fade
+                    bass *= fade
+                    mid *= fade
+                    treble *= fade
+
+            floor = max(0.10, min(0.45, float(state.music_floor) if math.isfinite(state.music_floor) else 0.16))
+            shimmer = 0.88 + 0.12 * math.sin(t_ms * 0.0024)
+            eff_floor = floor * shimmer
+            flow_phase = t_ms * 0.0022 * (0.65 + 1.45 * level)
             pal = state.music_palette
-
             if pal == "spectrum":
-                hue_base = (t_ms * 0.04 + bass * 90.0) % 360.0
-                for led, row, col, dist in _KEY_GEO:
-                    band = bass if row >= 3 else (mid if row >= 1 else treble)
-                    energy = max(floor * shimmer, min(1.0, floor + (1.0 - floor) * (0.55 * band + 0.45 * level)))
-                    r, g, bl = hsv_to_rgb((hue_base + col * 140 + row * 22) % 360.0, 0.95, 1.0)
-                    k = bk * energy
-                    out[led] = (int(round(r * k)), int(round(g * k)), int(round(bl * k)))
-                return out
+                pal = "rainbow"
 
-            if pal in MUSIC_PALETTES:
-                c_bass, c_mid, c_treb = MUSIC_PALETTES[pal]
+            if pal == "freq_split":
+                # Bass = Red/Orange (bottom), Mid = Yellow/Green (middle), Treble = Cyan/Blue/Violet (top)
+                bass_stops = ((255, 28, 20), (255, 115, 0))
+                mid_stops = ((255, 225, 0), (20, 240, 85))
+                treb_stops = ((0, 225, 255), (45, 95, 255), (175, 40, 255))
                 for led, row, col, _ in _KEY_GEO:
+                    wave = 0.5 + 0.5 * math.sin(flow_phase - col * 3.8)
                     if row >= 3:
-                        c = _lerp_rgb(c_bass, c_mid, col * 0.5)
-                        band = max(bass, level * 0.7)
+                        c = _gradient_sample(bass_stops, 0.55 * wave + 0.45 * bass)
+                        band = max(bass, level * 0.65)
                     elif row >= 1:
-                        c = _lerp_rgb(c_mid, c_treb, col * 0.6)
-                        band = max(mid, level * 0.65)
+                        c = _gradient_sample(mid_stops, 0.55 * col + 0.45 * wave)
+                        band = max(mid, level * 0.60)
                     else:
-                        c = c_treb
-                        band = max(treble, level * 0.6)
-                    energy = max(floor * shimmer, min(1.0, floor + (1.0 - floor) * band * 1.15))
-                    k = bk * energy
-                    out[led] = (int(round(c[0] * k)), int(round(c[1] * k)), int(round(c[2] * k)))
+                        c = _gradient_sample(treb_stops, (col * 0.7 + wave * 0.3) % 1.0)
+                        band = max(treble, level * 0.55)
+                    energy = eff_floor + (1.0 - eff_floor) * min(1.0, band * 1.15)
+                    out[led] = _scale_led_rgb(c, energy, bk, eff_floor)
                 return out
 
-            # Default "base" palette: guaranteed non-zero ambient glow floor during silent pauses
-            fr, fg, fb = base if (base[0] + base[1] + base[2]) > 0 else (34, 211, 238)
-            ambient = bk * floor * shimmer
-            dim = bk * (floor + (1.0 - floor) * level)
-            mr = max(int(round(fr * ambient)), int(min(255, bass * 255 * 1.25) * dim))
-            mg = max(int(round(fg * ambient)), int(min(255, mid * 255 * 1.25) * dim))
-            mb = max(int(round(fb * ambient)), int(min(255, treble * 255 * 1.25) * dim))
-            if mr == 0 and mg == 0 and mb == 0 and bk > 0.01:
-                mr, mg, mb = max(1, int(round(fr * ambient))), max(1, int(round(fg * ambient))), max(1, int(round(fb * ambient)))
-            for led, _, _, _ in _KEY_GEO:
-                out[led] = (mr, mg, mb)
+            if pal == "custom":
+                c_stops = tuple(self._rgb_cached(h) for h in state.music_custom_colors)
+                for led, row, col, dist in _KEY_GEO:
+                    wave = 0.5 + 0.5 * math.sin(flow_phase - col * 4.0)
+                    # Blend Primary -> Secondary -> Peak based on spatial position & beat energy
+                    t_color = max(0.0, min(1.0, 0.45 * col + 0.30 * bass + 0.25 * wave))
+                    c = _gradient_sample(c_stops, t_color)
+                    band = bass if row >= 3 else (mid if row >= 1 else treble)
+                    energy = eff_floor + (1.0 - eff_floor) * min(1.0, 0.60 * band + 0.40 * level + 0.12 * wave * level)
+                    out[led] = _scale_led_rgb(c, energy, bk, eff_floor)
+                return out
+
+            if pal in MUSIC_PALETTE_STOPS:
+                stops = MUSIC_PALETTE_STOPS[pal]
+                for led, row, col, dist in _KEY_GEO:
+                    wave = 0.5 + 0.5 * math.sin(flow_phase - col * 4.2 + row * 0.45)
+                    if pal == "fire":
+                        height_pos = (4.0 - row) / 4.0
+                        reach = min(1.0, floor + bass * 0.75 + level * 0.45)
+                        flame = max(0.0, 1.0 - max(0.0, height_pos - reach) * 2.1)
+                        c = _gradient_sample(stops, min(1.0, height_pos * 0.65 + bass * 0.35 + wave * 0.15))
+                        energy = eff_floor + (1.0 - eff_floor) * flame
+                    elif pal == "matrix":
+                        drop = (col * 0.65 + row * 0.18 + t_ms * 0.00045 * (0.6 + level * 1.6)) % 1.0
+                        c = _gradient_sample(stops, min(1.0, 0.75 * drop + 0.30 * bass))
+                        band = max(bass if row >= 3 else (mid if row >= 1 else treble), level * 0.65)
+                        energy = eff_floor + (1.0 - eff_floor) * min(1.0, band * 1.15)
+                    elif pal == "mono":
+                        c = _gradient_sample(stops, 0.5 * wave + 0.5 * level)
+                        band = max(bass if row >= 3 else (mid if row >= 1 else treble), level * 0.75)
+                        energy = eff_floor + (1.0 - eff_floor) * min(1.0, band * 1.12)
+                    else:
+                        # Rainbow, Cyberpunk, Aurora, Sunset: smooth multi-stop color flow + radial bass surge
+                        scroll = (t_ms * 0.00028 * (0.7 + 1.5 * level)) + bass * 0.18
+                        t_stop = (col * 0.72 + row * 0.07 + scroll) % 1.0
+                        c = _gradient_sample(stops, t_stop)
+                        radial = max(0.0, 1.0 - abs(dist - ((flow_phase * 0.32) % 0.75)) * 2.1)
+                        band = max(bass if row >= 3 else (mid if row >= 1 else treble), radial * bass * 0.85, level * 0.68)
+                        energy = eff_floor + (1.0 - eff_floor) * min(1.0, band * 1.15)
+                    out[led] = _scale_led_rgb(c, energy, bk, eff_floor)
+                return out
+
+            # Fallback "base" palette: vivid dual-tone wave using state.color -> state.color2
+            c1 = base if (base[0] + base[1] + base[2]) > 0 else (34, 211, 238)
+            c2 = base2 if (base2[0] + base2[1] + base2[2]) > 0 else (124, 92, 252)
+            for led, row, col, dist in _KEY_GEO:
+                wave = 0.5 + 0.5 * math.sin(flow_phase - col * 4.2)
+                mix_t = max(0.0, min(1.0, 0.55 * bass + 0.25 * wave + 0.20 * (1.0 - dist * 1.4)))
+                c = _lerp_rgb(c1, c2, mix_t)
+                band = bass if row >= 3 else (mid if row >= 1 else treble)
+                energy = eff_floor + (1.0 - eff_floor) * min(1.0, 0.55 * band + 0.45 * level + 0.12 * wave * level)
+                out[led] = _scale_led_rgb(c, energy, bk, eff_floor)
             return out
 
         if effect == "per_key":
@@ -624,16 +754,17 @@ class EffectEngine:
         if effect == "reactive":
             now = time.perf_counter()
             decay_s = max(0.35, 1.45 - (sf * 0.35))
-            hits = dict(state.reactive_hits)
-            heat_map = dict(state.reactive_heat)
+            hits = state.reactive_hits
+            heat_map = state.reactive_heat
             amb = (int(round(base2[0] * 0.14 * bk)), int(round(base2[1] * 0.14 * bk)), int(round(base2[2] * 0.14 * bk)))
             active_hits: list[tuple[int, float, float, float]] = []
-            for k in KEYS:
-                ts = hits.get(k.led)
-                if ts is not None:
-                    age = now - ts
-                    if age <= decay_s:
-                        active_hits.append((k.row, k.col, age, max(0.0, 1.0 - age / decay_s)))
+            if hits:
+                for k in KEYS:
+                    ts = hits.get(k.led)
+                    if ts is not None:
+                        age = now - ts
+                        if age <= decay_s:
+                            active_hits.append((k.row, k.col, age, max(0.0, 1.0 - age / decay_s)))
 
             for k in KEYS:
                 intensity = 0.0
@@ -668,9 +799,10 @@ class EffectEngine:
             lit_count = max(1, int(round(load * len(_SYSMON_METER_LEDS))))
             meter_active = set(_SYSMON_METER_LEDS[:lit_count])
             for led, row, _, _ in _KEY_GEO:
-                if led in _SYSMON_METER_LEDS:
+                meter_idx = _SYSMON_METER_INDEX.get(led)
+                if meter_idx is not None:
                     if led in meter_active:
-                        idx_pos = _SYSMON_METER_LEDS.index(led) / max(1, len(_SYSMON_METER_LEDS) - 1)
+                        idx_pos = meter_idx / max(1, len(_SYSMON_METER_LEDS) - 1)
                         mc = _sysmon_color(idx_pos)
                         out[led] = (int(round(mc[0] * bk)), int(round(mc[1] * bk)), int(round(mc[2] * bk)))
                     else:
