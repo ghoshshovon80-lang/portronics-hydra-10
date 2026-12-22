@@ -1,4 +1,4 @@
-# Portronics Hydra 10 RGB Studio (`v2.1.1`)
+# Portronics Hydra 10 RGB Studio (`v2.2.0`)
 
 Modern desktop RGB lighting, sync, and automation suite for the **Portronics Hydra 10** 65% mechanical gaming keyboard — supporting both **USB Wired (`258A:010C`, cmd `0x08`)** and **2.4 GHz Wireless (`3554:FA09`, cmd `0x88`)** modes with zero persistent EEPROM writes.
 
@@ -10,16 +10,21 @@ Modern desktop RGB lighting, sync, and automation suite for the **Portronics Hyd
 
 ---
 
-## Key Features (`v2.1.1`)
+## Key Features (`v2.2.0`)
 
-* **Flagship Matte-Dark Studio UI:** Deep `#0F1115` matte dark interface with elevated `#181B22` cards, crisp vector keyboard canvas, dynamic UI accent synchronization with your active RGB color, and optional light theme.
-* **13 Real-Time Lighting Effects:**
-  * *Static & Gradients:* **Solid**, **Dual-Tone Gradient** (`LTR`/`RTL`), **Per-Key Paint** (click-to-paint + undo/clear)
+* **Flagship Matte-Dark Studio UI:** Deep `#0F1115` matte dark interface with elevated `#171A21` cards, `#272C37` borders, crisp vector keyboard canvas, dynamic UI accent synchronization with your active RGB color, and optional light theme.
+* **Pixel Art & Shape Studio *(NEW in v2.2.0)*:**
+  * **Interactive Virtual Keyboard Canvas:** Custom-painted 68-key Hydra 10 matrix painter with **Brush** (click & drag), **Eraser** (or right-click any key), **Fill Bucket** / **Fill Background**, **Eyedropper**, **Undo / Redo**, **Clear Grid**, quick palette swatches, custom Hex/RGB pickers for foreground & background, and **Live Preview** streaming over HID.
+  * **19 Built-In Preset Shapes (1-Click Apply):** *Love & Emojis* (**Heart**, **Broken Heart**, **Smiley Face**, **Wink Face**, **Angry Face**), *Pop & Gaming* (**Avengers**, **Batman**, **Pokéball**, **Crosshair**, **Space Invader**), and *Symbols & Text* (**Arrows**, **Music Note**, **Power Icon**, **Lightning Bolt**, **Checkmark**, **`HI`**, **`GG`**, **`OK`**, **`LOVE`**).
+  * **Animation & Playback Engine:** **Static**, **Heartbeat Pulse** (double-beat lub-dub on foreground over steady background), **Reveal Transition** (wipe BG LTR → fade in FG), **Frame-by-Frame Loop (Mini GIF, 1–4 keyframes)** with Add/Duplicate/Delete + FPS slider, and **Scroll Text** rendered across rows 0–3 for crisp legibility above the 6.25u Spacebar.
+  * **Save, Share & Image Import:** Save/load/delete custom shapes as `.json`, **Import / Export JSON**, and **Import Image (`PNG`/`JPG`/`BMP`/`WEBP`)** downsampled to the 68-key LED matrix. Automatically engages **Always-Wake** (`IdleMonitor` suppression) while active.
+* **14 Real-Time Lighting Effects:**
+  * *Static & Gradients:* **Solid**, **Dual-Tone Gradient** (`LTR`/`RTL`), **Per-Key Paint** (click-to-paint + undo/clear), **Pixel Art Studio**
   * *Dynamic Waves:* **Breathing** (customizable min/max depth & Sine/Ease/Triangle curves), **Pulse**, **Color Cycle (Spectrum)**, **Rainbow Flow**, **Rainbow Wave**
   * *Interactive & Telemetry:* **Reactive Typing** (Wave Ripple, Typing Heatmap, Key Spark via passive non-blocking hook), **System Temp / Load Monitor** (Cyan → Green → Amber → Red + number-row load bar)
 * **Sync Studio (Screen Ambilight & Always-Wake Music Visualizer):**
   * **Screen Sync:** Low-latency Win32 GDI `StretchBlt` capture with selectable screen zones (`Full`, `Center`, `Bottom`, `Top`), FPS cap (`5–60`), saturation boost, and transition smoothing.
-  * **Music Sync (WASAPI Loopback):** 2048-point logarithmic-bin FFT bass/mid/treble separation with Automatic Gain Control (AGC), 9 vivid multi-stop palettes (**Full Rainbow Spectrum**, **Bass Fire / Lava**, **Cyberpunk / Synthwave**, **Ocean Aurora**, **Sunset Glow**, **Emerald Matrix / Toxic**, **RGB Frequency Split**, **Monochrome Beat Pulse**, and **Custom 3-Stop Picker**), keep-alive ambient shimmer floor during pauses, and **Always-Wake** suppression (automatically pauses software idle sleep while Music Sync is active and guards against empty/NaN WASAPI loopback buffers).
+  * **Music Sync (WASAPI Loopback):** 2048-point logarithmic-bin FFT bass/mid/treble separation with Automatic Gain Control (AGC), 10 vivid palettes (**Full Rainbow Spectrum**, **Bass Fire / Lava**, **Cyberpunk / Synthwave**, **Ocean Aurora**, **Sunset Glow**, **Emerald Matrix / Toxic**, **RGB Frequency Split**, **Monochrome Beat Pulse**, **Custom 3-Stop Picker**, and **Base Color Sync**), keep-alive ambient shimmer floor during pauses, and **Always-Wake** suppression (automatically pauses software idle sleep while Music Sync is active and guards against empty/NaN WASAPI loopback buffers).
 * **Circular Reset & Refresh Controls:** Polished circular Reset-to-Default (`360°` spin animation + `"Reset!"` confirmation) and browser-style Refresh buttons across Sync Studio, Settings, and the sidebar device card to restore defaults or re-initialize HID handles, audio loopback endpoints, and screen capture on the fly.
 * **Per-App Auto-Profile Switching:** Automatically detects the active foreground `.exe` (games, emulators, editors, browsers) and switches to a linked `.json` profile, reverting to your default fallback profile when minimized or closed.
 * **Software Idle Sleep & Auto-Dim Timer:** Uses Windows `GetLastInputInfo` to dim (`15%`) or turn off (`0%`) RGB after inactivity and wakes immediately on input (automatically paused during active Music Sync).
@@ -79,16 +84,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\refresh_icon_cache.ps1
 |---|---|
 | `gui_qt.py` | PySide6 entry point (`--minimized`, single-instance IPC, `AppUserModelID`) |
 | `PortronicsHydra10.spec` | PyInstaller one-file build spec |
-| `backend/rgb_controller.py` | Dual-mode HID controller (`0x08` / `0x88`), 13-effect engine & CLI |
+| `backend/rgb_controller.py` | Dual-mode HID controller (`0x08` / `0x88`), 14-effect engine & CLI |
 | `hydra_ui/main_window.py` | Left-sidebar Studio shell, hot-plug watcher & system tray |
-| `hydra_ui/pages/` | Dashboard, Lighting Studio, Sync Studio, Keybinds, Profiles & Auto, Settings |
+| `hydra_ui/pixel_art.py` | Pixel Art engine, 19 presets, 4-row font, animations, JSON & image import |
+| `hydra_ui/widgets/pixel_canvas.py` | Interactive 68-key painter canvas & miniature preset thumbnails |
+| `hydra_ui/pages/` | Dashboard, Lighting, Sync Studio, Pixel Art Studio, Keybinds, Profiles & Auto, Settings |
 | `hydra_ui/extras.py` | Win32 GDI Screen Sync & hardened WASAPI loopback Music Sync |
 | `hydra_ui/automation.py` | Foreground app monitor, Always-Wake `IdleMonitor`, SysMon, reactive watcher |
 | `hydra_ui/config.py` & `profiles.py` | Persistent `settings.json`, Windows Startup registry & `.json` profiles |
 | `hydra_ui/updater.py` | Non-blocking GitHub Releases update checker |
 | `assets/` | Hybrid DIB+PNG `.ico` icons and `dashboard_preview.png` |
 | `tools/` | `generate_icon.py`, `create_shortcut.ps1`, `refresh_icon_cache.ps1`, HID tools |
-| `installer/PortronicsHydra10.iss` | Inno Setup 6+ installer script (`v2.1.1`) |
+| `installer/PortronicsHydra10.iss` | Inno Setup 6+ installer script (`v2.2.0`) |
 | `docs/` | Hardware, protocol, safety, rollback, and verification documentation |
 
 ---

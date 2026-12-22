@@ -31,9 +31,11 @@ from hydra_ui.hotkeys import SoftwareDisconnectWatcher
 from hydra_ui.pages.dashboard import DashboardPage
 from hydra_ui.pages.keybindings import KeyBindingsPage
 from hydra_ui.pages.lighting import LightingPage
+from hydra_ui.pages.pixel_art import PixelArtPage
 from hydra_ui.pages.profiles_auto import ProfilesAutomationPage
 from hydra_ui.pages.settings import SettingsPage
 from hydra_ui.pages.sync_studio import SyncStudioPage
+from hydra_ui.pixel_art import PixelArtEngine
 from hydra_ui.profiles import resource_path
 from hydra_ui.theme import apply_theme
 from hydra_ui.widgets.icons import SpinIconButton
@@ -116,7 +118,11 @@ class MainWindow(QMainWindow):
             saturation_boost=self.cfg.screen_saturation,
             smoothing=self.cfg.screen_smoothing,
         )
-        self.engine = core.EffectEngine(self.screen.sample)
+        self.pixel_art_engine = PixelArtEngine()
+        self.engine = core.EffectEngine(
+            self.screen.sample,
+            pixel_art_sampler=self.pixel_art_engine.sample,
+        )
         self.audio: AudioReactive | None = None
 
         self.controller: core.HydraController | None = None
@@ -125,6 +131,7 @@ class MainWindow(QMainWindow):
         self.rate_profile = self.cfg.rate_profile if self.cfg.rate_profile in core.RATE_PROFILES else "safe"
         self.active_profile_name = self.cfg.last_profile or ""
         self._effect_before_off = "solid"
+        self._effect_before_pixel_art = "solid"
         self._auto_applied_profile: str | None = None
         self._last_fg_exe = ""
 
@@ -245,6 +252,7 @@ class MainWindow(QMainWindow):
         self.keybindings_page = KeyBindingsPage(self.state, self.engine)
         self.profiles_page = ProfilesAutomationPage(self.state)
         self.settings_page = SettingsPage(self.state, self.cfg)
+        self.pixel_art_page = PixelArtPage(self.state, self.pixel_art_engine)
 
         for p in (
             self.dashboard_page,
@@ -253,6 +261,7 @@ class MainWindow(QMainWindow):
             self.keybindings_page,
             self.profiles_page,
             self.settings_page,
+            self.pixel_art_page,
         ):
             self.pages.addWidget(p)
 
@@ -296,6 +305,7 @@ class MainWindow(QMainWindow):
             (0, "⌂   Dashboard"),
             (1, "✦   Lighting Studio"),
             (2, "◈   Sync Studio"),
+            (6, "▦   Pixel Art Studio"),
             (3, "⌨   Macros && Keybinds"),
             (4, "⊞   Profiles && Auto"),
             (5, "⚙   Settings && Updates"),
@@ -428,6 +438,11 @@ class MainWindow(QMainWindow):
         self.settings_page.autoStartRgbChanged.connect(self._on_autostart_rgb_changed)
         self.settings_page.settingsImported.connect(self._on_settings_imported)
 
+        # Pixel Art & Shape Studio
+        self.pixel_art_page.applyRequested.connect(self._on_pixel_art_apply)
+        self.pixel_art_page.livePreviewToggled.connect(self._on_pixel_art_live_preview)
+        self.pixel_art_page.animationStateChanged.connect(self._on_pixel_art_state_changed)
+
     def show_page(self, index: int):
         self.pages.setCurrentIndex(index)
         btn = self.nav_group.button(index)
@@ -454,6 +469,7 @@ class MainWindow(QMainWindow):
         self.keybindings_page.apply_palette(tokens)
         self.profiles_page.apply_palette(tokens)
         self.settings_page.apply_palette(tokens)
+        self.pixel_art_page.apply_palette(tokens)
         self._paint_status_dot()
 
     def _on_color_changed(self, _hex_color: str):
@@ -505,6 +521,10 @@ class MainWindow(QMainWindow):
         elif self.audio is not None:
             self.stop_audio()
 
+        if self.state.effect != "pixel_art" and self.pixel_art_page.is_active():
+            self.pixel_art_page.set_applied_active(False)
+            self.pixel_art_page.set_live_preview_state(False)
+
         self._reactive_watcher.set_enabled(
             self.state.effect == "reactive" and self.cfg.reactive_enabled
         )
@@ -535,6 +555,9 @@ class MainWindow(QMainWindow):
 
         if key != "off":
             self._effect_before_off = key
+        if key != "pixel_art" and self.pixel_art_page.is_active():
+            self.pixel_art_page.set_applied_active(False)
+            self.pixel_art_page.set_live_preview_state(False)
 
         self.state.effect = key
         self._reactive_watcher.set_enabled(key == "reactive" and self.cfg.reactive_enabled)
@@ -589,10 +612,61 @@ class MainWindow(QMainWindow):
             self.sync_page.update_status(False, "")
         self._sync_idle_suppression()
 
+    def _on_pixel_art_apply(self, active: bool):
+        if active:
+            if self.state.effect != "pixel_art":
+                self._effect_before_pixel_art = self.state.effect
+            if self.audio is not None:
+                self.stop_audio()
+            self.state.pixel_art_is_static = self.pixel_art_engine.is_static_output()
+            self.state.effect = "pixel_art"
+            self._reactive_watcher.set_enabled(False)
+            self.pixel_art_page.set_applied_active(True)
+            self._sync_idle_suppression()
+            self.lighting_page.apply_state_to_ui()
+            self._update_tray_actions()
+            if self.device_ok and self.controller is None:
+                self.start_stream(skip_confirm=self._session_confirmed)
+        else:
+            self.pixel_art_page.set_applied_active(False)
+            self.pixel_art_page.set_live_preview_state(False)
+            fallback = self._effect_before_pixel_art or "solid"
+            if fallback == "pixel_art":
+                fallback = "solid"
+            self.select_effect(fallback)
+
+    def _on_pixel_art_live_preview(self, enabled: bool):
+        self.pixel_art_page.set_live_preview_state(enabled)
+        if enabled:
+            if self.state.effect != "pixel_art":
+                self._effect_before_pixel_art = self.state.effect
+            if self.audio is not None:
+                self.stop_audio()
+            self.state.pixel_art_is_static = self.pixel_art_engine.is_static_output()
+            self.state.effect = "pixel_art"
+            self._reactive_watcher.set_enabled(False)
+            if self.device_ok and self.controller is None:
+                self.start_stream(skip_confirm=self._session_confirmed)
+        else:
+            if not self.pixel_art_page._applied_active and self.state.effect == "pixel_art":
+                fallback = self._effect_before_pixel_art or "solid"
+                if fallback == "pixel_art":
+                    fallback = "solid"
+                self.select_effect(fallback)
+        self._sync_idle_suppression()
+        self.lighting_page.apply_state_to_ui()
+        self._update_tray_actions()
+
+    def _on_pixel_art_state_changed(self):
+        self.state.pixel_art_is_static = self.pixel_art_engine.is_static_output()
+        self._sync_idle_suppression()
+
     def _sync_idle_suppression(self):
         music_active = (self.state.effect == "music") and (self.audio is not None and self.audio.running)
-        self._idle_monitor.set_suppressed(music_active)
-        if music_active:
+        pixel_active = (self.state.effect == "pixel_art") and self.pixel_art_page.is_active()
+        suppress = music_active or pixel_active
+        self._idle_monitor.set_suppressed(suppress)
+        if suppress:
             self.state.idle_multiplier = 1.0
 
     def _toggle_music(self):
@@ -1182,6 +1256,7 @@ class MainWindow(QMainWindow):
         self._fg_monitor.stop()
         self._sysmon.stop()
         self.screen.close()
+        self.pixel_art_page.shutdown()
         self.keybindings_page.shutdown()
         if self._thread is not None and self._thread.isRunning():
             self._thread.wait(1500)

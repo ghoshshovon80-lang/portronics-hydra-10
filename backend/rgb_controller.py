@@ -379,6 +379,7 @@ EFFECTS = (
     "reactive",
     "sysmon",
     "per_key",
+    "pixel_art",
     "screen",
     "music",
 )
@@ -540,6 +541,8 @@ class LightingState:
     reactive_mode: str = "ripple"
     reactive_hits: dict[int, float] = field(default_factory=dict)
     reactive_heat: dict[int, float] = field(default_factory=dict)
+    # pixel art studio static hint (avoids redundant HID writes when holding a static shape)
+    pixel_art_is_static: bool = False
 
     def speed_factor(self) -> float:
         return 0.15 + (max(0, min(100, self.speed)) / 100.0) * 2.35
@@ -548,8 +551,13 @@ class LightingState:
 class EffectEngine:
     """Pure effect math: t (ms) -> 96 RGB triples."""
 
-    def __init__(self, screen_sampler: Callable[[], list[tuple[int, int, int]]] | None = None):
+    def __init__(
+        self,
+        screen_sampler: Callable[[], list[tuple[int, int, int]]] | None = None,
+        pixel_art_sampler: Callable[[float], list[tuple[int, int, int]]] | None = None,
+    ):
         self._screen = screen_sampler
+        self._pixel_art = pixel_art_sampler
         self._hex_cache: dict[str, tuple[int, int, int]] = {}
 
     def _rgb_cached(self, hex_color: str) -> tuple[int, int, int]:
@@ -589,6 +597,17 @@ class EffectEngine:
             sampled = self._screen()
             for k, (r, g, bl) in zip(KEYS, sampled):
                 out[k.led] = (int(round(r * bk)), int(round(g * bk)), int(round(bl * bk)))
+            return out
+
+        if effect == "pixel_art" and self._pixel_art is not None:
+            sampled = self._pixel_art(t_ms)
+            for k in KEYS:
+                r, g, bl = sampled[k.led] if k.led < len(sampled) else (0, 0, 0)
+                out[k.led] = (
+                    max(0, min(255, int(round(r * bk)))),
+                    max(0, min(255, int(round(g * bk)))),
+                    max(0, min(255, int(round(bl * bk)))),
+                )
             return out
 
         if effect == "music":
@@ -1214,7 +1233,9 @@ class HydraController:
             frame_start = time.perf_counter()
             t_ms = (frame_start - start) * 1000.0
             colors = engine.frame(state, t_ms)
-            static = state.effect in ("solid", "gradient", "per_key", "off")
+            static = state.effect in ("solid", "gradient", "per_key", "off") or (
+                state.effect == "pixel_art" and state.pixel_art_is_static
+            )
             if static:
                 digest = hash((tuple(colors[led] for led in KEY_LEDS), state.wired_order))
                 # Active keep-alive every 0.25 s prevents wired controller timeout
@@ -1261,7 +1282,9 @@ class HydraController:
 
                     chunks = build_chunks(encode_groups(groups))
                     digest = hash(b"".join(chunks))
-                    static = state.effect in ("solid", "gradient", "per_key", "off")
+                    static = state.effect in ("solid", "gradient", "per_key", "off") or (
+                        state.effect == "pixel_art" and state.pixel_art_is_static
+                    )
 
                     # Static colours are refreshed every 0.5 s to maintain active overlay.
                     if static and digest == last_hash and (frame_start - last_send) < 0.5:

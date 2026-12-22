@@ -2,7 +2,7 @@
 ; Build dist\PortronicsHydra10.exe first, then compile this script with Inno Setup 6+.
 
 #define MyAppName "Portronics Hydra 10 RGB"
-#define MyAppVersion "2.1.1"
+#define MyAppVersion "2.2.0"
 #define MyAppPublisher "Portronics Hydra 10 Community"
 #define MyAppURL "https://github.com/ghoshshovon80-lang/portronics-hydra-10"
 #define MyAppExeName "PortronicsHydra10.exe"
